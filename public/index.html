@@ -233,6 +233,12 @@
     </div>
   </div>
 
+  <div class="field">
+    <label for="official-export-dir">Official ChatGPT export folder (optional)</label>
+    <input type="text" id="official-export-dir" placeholder="Folder of the unzipped &quot;Export data&quot; file from ChatGPT settings">
+    <div class="options-hint">Files found there are copied instead of downloaded, which saves many rate-limited requests.</div>
+  </div>
+
   <div class="field" style="margin-bottom:16px">
     <label for="concurrency">Parallel downloads</label>
     <select id="concurrency" style="width:100%;background:#0f172a;border:2px solid #334155;border-radius:8px;color:#e2e8f0;padding:10px 12px;font-size:13px;outline:none;margin-top:0">
@@ -394,6 +400,7 @@
       outputDir: _fpCurrentPath,
       concurrency: document.getElementById('concurrency').value,
       keepAwake: document.getElementById('keep-awake').checked,
+      officialExportDir: document.getElementById('official-export-dir').value.trim(),
     }));
   }
 
@@ -443,6 +450,7 @@
     dirField.placeholder = cfg.defaultDir;
     if (saved.concurrency)             document.getElementById('concurrency').value  = saved.concurrency;
     if (saved.keepAwake !== undefined)  document.getElementById('keep-awake').checked = saved.keepAwake;
+    if (saved.officialExportDir)        document.getElementById('official-export-dir').value = saved.officialExportDir;
   });
 
   function startExport() {
@@ -462,6 +470,7 @@
       },
       dateFrom: document.getElementById('opt-date-from').value,
       dateTo:   document.getElementById('opt-date-to').value,
+      officialExportDir: document.getElementById('official-export-dir').value.trim(),
     };
 
     if (!raw) return alert('Please paste the session JSON first.');
@@ -474,7 +483,7 @@
     if (!token) return alert('No "accessToken" found. Make sure you are logged in and copied the full page.');
 
     // Save preferences
-    localStorage.setItem('cge_prefs', JSON.stringify({ outputDir, concurrency, keepAwake }));
+    localStorage.setItem('cge_prefs', JSON.stringify({ outputDir, concurrency, keepAwake, officialExportDir: exportOptions.officialExportDir }));
 
     document.getElementById('export-btn').disabled      = true;
     document.getElementById('token-input').disabled     = true;
