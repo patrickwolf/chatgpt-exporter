@@ -190,7 +190,19 @@ function safeDate(ct) {
 }
 
 function sanitizeFilename(name, maxLen = 80) {
-  return name.replace(/[<>:"/\\|?*]/g, "_").replace(/^[. ]+|[. ]+$/g, "").slice(0, maxLen) || "untitled";
+  return name.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/\s{2,}/g, " ")   // newlines/tabs in titles
+    .replace(/[<>:"/\\|?*]/g, "_").replace(/^[. ]+|[. ]+$/g, "").slice(0, maxLen) || "untitled";
+}
+
+// A name for a saved file: last path segment only (names can be "user-…/mnt/data/x.png"),
+// unsafe characters replaced, and the extension kept when shortening
+function safeFileName(name, maxLen = 120) {
+  const last = String(name || "").split(/[\\/]/).filter(Boolean).pop() || "file";
+  const clean = sanitizeFilename(last, 1000);
+  if (clean.length <= maxLen) return clean;
+  const dot = clean.lastIndexOf(".");
+  const ext = dot > 0 && clean.length - dot <= 10 ? clean.slice(dot) : "";
+  return clean.slice(0, maxLen - ext.length) + ext;
 }
 
 function stripCitations(str) {
@@ -226,6 +238,9 @@ function extractFileReferences(convo) {
       for (const part of msg.content.parts) {
         if (part?.content_type === "image_asset_pointer" && part.asset_pointer) {
           const match = part.asset_pointer.match(/^(?:file-service|sediment):\/\/(.+)$/);
+          // "<hash>#file_…#p_0.….jpg" = page preview of an uploaded PDF/document: not downloadable,
+          // and the document itself is saved as an attachment
+          if (match && match[1].includes("#")) continue;
           if (match && !seen.has(match[1])) {
             seen.add(match[1]);
             refs.push({ fileId: match[1], filename: part.metadata?.dalle?.prompt ? "dalle_image.png" : "image.png", type: "image" });
@@ -300,6 +315,17 @@ async function downloadFile(fileId, token, fallbackName, debugLog, gizmoId) {
   return { filename, buffer };
 }
 
+// Downloaded image paths in a tool message (where generated images live)
+function toolImagePaths(msg, fileMap) {
+  const paths = [];
+  for (const part of msg.content?.parts || []) {
+    if (part?.content_type !== "image_asset_pointer" || !part.asset_pointer) continue;
+    const match = part.asset_pointer.match(/^(?:file-service|sediment):\/\/(.+)$/);
+    if (match && fileMap[match[1]]) paths.push(fileMap[match[1]]);
+  }
+  return paths;
+}
+
 // ── Markdown converter ───────────────────────────────────────────────
 
 function conversationToMarkdown(convo, fileMap = {}) {
@@ -324,7 +350,14 @@ function conversationToMarkdown(convo, fileMap = {}) {
       if (msg?.content?.parts) {
         const role        = msg.author?.role || "unknown";
         const contentType = msg.content?.content_type || "text";
-        if (role === "system" || role === "tool") { queue.push(...(node.children || [])); continue; }
+        if (role === "system") { queue.push(...(node.children || [])); continue; }
+        if (role === "tool") {
+          // Tool output is internal, except generated images (DALL·E / GPT-4o image gen)
+          const imgs = toolImagePaths(msg, fileMap);
+          if (imgs.length) lines.push(`## Assistant\n\n${imgs.map((p) => `![image](${p})`).join("\n")}\n`);
+          queue.push(...(node.children || []));
+          continue;
+        }
         if (role === "assistant" && contentType !== "text") { queue.push(...(node.children || [])); continue; }
 
         const textParts = [];
@@ -401,7 +434,11 @@ function conversationToHtml(convo, fileMap = {}, allConversations = [], currentF
           }
         }
         const text = stripCitations(textParts.join("\n")).trim();
-        if (text || imageParts.length || attachments.length) {
+        if (role === "tool" && imageParts.length) {
+          // Generated images: show them as a visible assistant message, not hidden as tool output
+          messages.push({ role: "assistant", text: "", images: imageParts, attachments: [], isInternal: false, contentType });
+          if (text) messages.push({ role, text, images: [], attachments: [], isInternal, contentType });
+        } else if (text || imageParts.length || attachments.length) {
           messages.push({ role, text, images: imageParts, attachments, isInternal, contentType });
         }
       }
@@ -1030,7 +1067,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
                 sendEvent("status", `Project ${pi + 1}/${allProjects.length} "${projName}" — downloading file ${fi + 1}/${filesList.length}: ${fileName}`);
                 try {
                   const { buffer, filename: dlName } = await downloadFile(fileId, token, fileName, null, proj.gizmoId);
-                  const safe = sanitizeFilename(dlName || fileName);
+                  const safe = safeFileName(dlName || fileName);
                   writeFileSync(join(resDir, safe), buffer);
                   zipFiles.push({ path: `projects/${projSafe}/resources/${safe}`, data: buffer });
                   log(`PROJECT  "${projName}" resource: ${dlName || fileName}`);
@@ -1257,7 +1294,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
                 totalFiles++;
                 try {
                   const { filename: dlName, buffer } = await downloadFile(ref.fileId, token, ref.filename);
-                  const actualName = deduplicateFilename(dlName || ref.filename, usedNames);
+                  const actualName = deduplicateFilename(safeFileName(dlName || ref.filename), usedNames);
                   writeFileSync(join(convFilesDirFull, actualName), buffer);
                   zipFiles.push({ path: `${zipPrefix}files/${fname}/${actualName}`, data: buffer });
                   fileMap[ref.fileId] = `../files/${fname}/${actualName}`;
