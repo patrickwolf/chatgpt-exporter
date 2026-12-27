@@ -5,7 +5,8 @@
  * user pastes their session JSON, and conversations are exported.
  *
  * Improvements over v1:
- *   • Resume:    skips conversations whose .json file already exists
+ *   • Resume:    skips conversations whose .json file already exists; files that
+ *                failed are tried again on the next run (see _filemap.json)
  *   • Speed:     5 parallel downloads + 100ms delay (was sequential 500ms)
  *   • Projects:  exports ChatGPT project conversations to projects/{name}/
  *   • No deps:   only built-in Node.js modules
@@ -203,6 +204,34 @@ function safeFileName(name, maxLen = 120) {
   const dot = clean.lastIndexOf(".");
   const ext = dot > 0 && clean.length - dot <= 10 ? clean.slice(dot) : "";
   return clean.slice(0, maxLen - ext.length) + ext;
+}
+
+// Each files folder keeps _filemap.json: fileId → saved file name, or
+// { error, tries, gone } for a failed download. A resume uses it to fetch only what is missing.
+const FILEMAP_NAME = "_filemap.json";
+const GIVE_UP_AFTER_TRIES = 3; // runs a failing file is tried before it counts as gone
+function readFileMap(dir) {
+  try { return JSON.parse(readFileSync(join(dir, FILEMAP_NAME), "utf8")); } catch { return null; }
+}
+function writeFileMap(dir, map) {
+  writeFileSync(join(dir, FILEMAP_NAME), JSON.stringify(map, null, 2), "utf8");
+}
+// Download needed: no entry yet, a failure not given up on, or the saved file was deleted
+function needsDownload(map, dir, fileId) {
+  const e = map[fileId];
+  return typeof e === "string" ? !existsSync(join(dir, e)) : !e?.gone;
+}
+// Entry for a failed download: gone for good when ChatGPT says so, or after a few tries
+function failedEntry(prev, msg) {
+  const tries = (prev?.tries || 0) + 1;
+  const gone  = /^HTTP (403|404|410|422)\b/.test(msg) || tries >= GIVE_UP_AFTER_TRIES;
+  return gone ? { error: msg, tries, gone } : { error: msg, tries };
+}
+// Map entries → links used by the Markdown/HTML renderers
+function fileLinks(map, fname) {
+  const links = {};
+  for (const [id, name] of Object.entries(map || {})) if (typeof name === "string") links[id] = `../files/${fname}/${name}`;
+  return links;
 }
 
 function stripCitations(str) {
@@ -1059,19 +1088,26 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
             if (filesList.length) {
               const resDir = join(projDir, "resources");
               mkdirSync(resDir, { recursive: true });
+              const resMap = readFileMap(resDir) || {};
               for (let fi = 0; fi < filesList.length; fi++) {
                 const f = filesList[fi];
                 const rawId    = f.file_id || f.id || "";
                 const fileId   = rawId.startsWith("file") ? rawId : `file-${rawId}`;
                 const fileName = f.name || f.filename || rawId;
+                if (!needsDownload(resMap, resDir, fileId)) continue; // saved in an earlier run, or gone
                 sendEvent("status", `Project ${pi + 1}/${allProjects.length} "${projName}" — downloading file ${fi + 1}/${filesList.length}: ${fileName}`);
                 try {
                   const { buffer, filename: dlName } = await downloadFile(fileId, token, fileName, null, proj.gizmoId);
                   const safe = safeFileName(dlName || fileName);
                   writeFileSync(join(resDir, safe), buffer);
                   zipFiles.push({ path: `projects/${projSafe}/resources/${safe}`, data: buffer });
+                  resMap[fileId] = safe;
                   log(`PROJECT  "${projName}" resource: ${dlName || fileName}`);
-                } catch (e) { log(`PROJECT  "${projName}" file failed: ${e.message}`); }
+                } catch (e) {
+                  resMap[fileId] = failedEntry(resMap[fileId], e.message);
+                  log(`PROJECT  "${projName}" file failed: ${e.message}`);
+                }
+                writeFileMap(resDir, resMap);
               }
             }
           } catch { /* resources may not exist */ }
@@ -1184,21 +1220,35 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
             const oldJsonPath = join(convJsonDir, `${oldFname}.json`);
 
             // Helper: regenerate HTML if missing (uses existing JSON, no API call)
-            const ensureHtml = (convo, fName) => {
+            const ensureHtml = (convo, fName, links = {}) => {
               if (!fmts.html) return;
               const htmlPath = join(convHtmlDir, `${fName}.html`);
               if (!existsSync(htmlPath)) {
                 try {
                   const groupKey = baseDirParts.length ? baseDirParts.join("/") : "__root__";
                   mkdirSync(convHtmlDir, { recursive: true });
-                  writeFileSync(htmlPath, conversationToHtml(convo, {}, convosByGroup[groupKey] || [], fName), "utf8");
+                  writeFileSync(htmlPath, conversationToHtml(convo, links, convosByGroup[groupKey] || [], fName), "utf8");
                 } catch { /* non-fatal */ }
               }
             };
 
+            const convFilesDirFull = join(convFilesDir, fname);
+            const savedMap = readFileMap(convFilesDirFull);
+            let saved = null; // saved conversation whose files are incomplete: no need to fetch it again
+
             // Resume: new-format file exists
             if (existsSync(jsonPath)) {
-              ensureHtml(JSON.parse(readFileSync(jsonPath, "utf8")), fname);
+              const convo = JSON.parse(readFileSync(jsonPath, "utf8"));
+              // shortcut: chats saved before _filemap.json existed are not re-checked; delete a chat's .json to export it again
+              const incomplete = savedMap && extractFileReferences(convo)
+                .some((r) => r.type !== "citation" && needsDownload(savedMap, convFilesDirFull, r.fileId));
+              if (incomplete) {
+                saved = convo;
+                log(`RESUME   "${title}" — downloading missing files`);
+              }
+            }
+            if (existsSync(jsonPath) && !saved) {
+              ensureHtml(JSON.parse(readFileSync(jsonPath, "utf8")), fname, fileLinks(savedMap, fname));
               skipped++;
               const done = newCount + skipped + failed.length;
               if (skipped % 25 === 0 || done === total) {
@@ -1279,32 +1329,38 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
               }
             }
 
-            const convo   = await apiGet(`conversation/${cid}`, token);
+            const convo   = saved || await apiGet(`conversation/${cid}`, token);
             const jsonStr = JSON.stringify(convo, null, 2);
 
-            // Download attached files
+            // Download attached files (on a resume only the missing ones)
             const fileRefs  = extractFileReferences(convo);
-            const fileMap   = {};
-            const usedNames = new Set();
+            const map       = savedMap || {};
+            const usedNames = new Set(Object.values(map).filter((n) => typeof n === "string"));
 
             if (fileRefs.length) {
-              const convFilesDirFull = join(convFilesDir, fname);
               mkdirSync(convFilesDirFull, { recursive: true });
               for (const ref of fileRefs) {
+                if (!needsDownload(map, convFilesDirFull, ref.fileId)) continue;
                 totalFiles++;
                 try {
                   const { filename: dlName, buffer } = await downloadFile(ref.fileId, token, ref.filename);
-                  const actualName = deduplicateFilename(safeFileName(dlName || ref.filename), usedNames);
+                  const actualName = typeof map[ref.fileId] === "string"
+                    ? map[ref.fileId] // saved file was deleted: write it back under its name
+                    : deduplicateFilename(safeFileName(dlName || ref.filename), usedNames);
                   writeFileSync(join(convFilesDirFull, actualName), buffer);
                   zipFiles.push({ path: `${zipPrefix}files/${fname}/${actualName}`, data: buffer });
-                  fileMap[ref.fileId] = `../files/${fname}/${actualName}`;
+                  map[ref.fileId] = actualName;
                   await sleep(DELAY);
                 } catch (e) {
                   failedFiles++;
                   failedFileDetails.push(`${ref.filename} (${ref.fileId}): ${e.message}`);
+                  map[ref.fileId] = failedEntry(map[ref.fileId], e.message);
+                  log(`FILE     "${title}" ${ref.filename}: ${e.message}${map[ref.fileId].gone ? " — gone, not tried again" : ""}`);
                 }
+                writeFileMap(convFilesDirFull, map); // after every file, so a stopped run loses nothing
               }
             }
+            const fileMap = fileLinks(map, fname);
 
             // Write JSON (always — resume key + raw data)
             mkdirSync(convJsonDir, { recursive: true });
