@@ -244,6 +244,17 @@
     </select>
   </div>
 
+  <div class="field" style="margin-bottom:16px">
+    <label for="pause">Pause between requests</label>
+    <select id="pause" style="width:100%;background:#0f172a;border:2px solid #334155;border-radius:8px;color:#e2e8f0;padding:10px 12px;font-size:13px;outline:none;margin-top:0">
+      <option value="0.1" selected>0.1 s — fast (default)</option>
+      <option value="3">about 3 s — steady</option>
+      <option value="20">about 20 s — gentle</option>
+      <option value="60">about 1 min — very gentle, for large accounts</option>
+    </select>
+    <div class="options-hint">ChatGPT allows a burst of requests, then only a few per minute. If you keep getting rate limits, choose a longer pause with 1 parallel download. Pauses vary randomly.</div>
+  </div>
+
   <div class="options-section">
     <div class="options-header" onclick="toggleOptions(this)">
       <span class="options-arrow">▸</span>
@@ -394,6 +405,7 @@
       outputDir: _fpCurrentPath,
       concurrency: document.getElementById('concurrency').value,
       keepAwake: document.getElementById('keep-awake').checked,
+      pause: document.getElementById('pause').value,
     }));
   }
 
@@ -443,6 +455,7 @@
     dirField.placeholder = cfg.defaultDir;
     if (saved.concurrency)             document.getElementById('concurrency').value  = saved.concurrency;
     if (saved.keepAwake !== undefined)  document.getElementById('keep-awake').checked = saved.keepAwake;
+    if (saved.pause)                    document.getElementById('pause').value        = saved.pause;
   });
 
   function startExport() {
@@ -462,6 +475,7 @@
       },
       dateFrom: document.getElementById('opt-date-from').value,
       dateTo:   document.getElementById('opt-date-to').value,
+      pauseSeconds: parseFloat(document.getElementById('pause').value),
     };
 
     if (!raw) return alert('Please paste the session JSON first.');
@@ -474,7 +488,7 @@
     if (!token) return alert('No "accessToken" found. Make sure you are logged in and copied the full page.');
 
     // Save preferences
-    localStorage.setItem('cge_prefs', JSON.stringify({ outputDir, concurrency, keepAwake }));
+    localStorage.setItem('cge_prefs', JSON.stringify({ outputDir, concurrency, keepAwake, pause: document.getElementById('pause').value }));
 
     document.getElementById('export-btn').disabled      = true;
     document.getElementById('token-input').disabled     = true;

@@ -76,7 +76,11 @@ async function debugFetch(url, options = {}) {
 const API_BASE      = "https://chatgpt.com/backend-api";
 const API_BASE_PUB  = "https://chatgpt.com/public-api";
 const PAGE_SIZE  = 100;
-const DELAY      = 100;   // ms between requests per slot (was 500ms)
+const DELAY      = 100;   // default ms between requests per slot (was 500ms)
+// Pause after a request. Random (half to one and a half times the setting), so requests have
+// no fixed machine rhythm; large accounts can choose a long pause in the page.
+let pauseMs = DELAY; // set by runExport from the page's "Pause between requests"
+const pause = () => sleep(pauseMs * (0.5 + Math.random()));
 const HOST       = "127.0.0.1";
 const PORT       = 8523;
 const DEVICE_ID  = randomUUID();
@@ -873,7 +877,9 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
     const logPath = join(logsDir, `export-${logTs}.log`);
     const log = (msg) => appendFileSync(logPath, `[${new Date().toISOString()}] ${msg}\n`, "utf8");
 
-    log(`Export started — output: ${rootDir} — concurrency: ${CONCURRENCY}`);
+    const pauseSec = Number(exportOptions?.pauseSeconds);
+    pauseMs = pauseSec >= 0 && pauseSec <= 600 ? pauseSec * 1000 : DELAY;
+    log(`Export started — output: ${rootDir} — concurrency: ${CONCURRENCY} — pause: ${pauseMs / 1000}s (random ±50%)`);
 
     const _send = sendEvent;
     sendEvent = (type, data) => {
@@ -928,7 +934,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
           }
           cursor = data.list?.cursor || data.cursor || data.next_cursor || null;
           if (!cursor) break;
-          await sleep(DELAY);
+          await pause();
         }
         sendEvent("status", `Exported ${gptCount} GPT(s).`);
         log(`GPT export done — ${gptCount} GPT(s)`);
@@ -965,7 +971,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
           }
           cursor = data.list?.cursor || data.cursor || null;
           if (!cursor) break;
-          await sleep(DELAY);
+          await pause();
         }
       } catch (e) {
         log(`Projects fetch skipped: ${e.message}`);
@@ -995,7 +1001,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
             }
             cur = data.cursor || data.next_cursor || null;
             if (!cur) break;
-            await sleep(DELAY);
+            await pause();
           } catch { break; }
         }
       }
@@ -1072,7 +1078,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
         sendEvent("status", `Fetching conversation list... ${allConversations.length}/${fetchTotal}`);
         offset += PAGE_SIZE;
         if (offset >= fetchTotal) break;
-        await sleep(DELAY);
+        await pause();
       }
 
       // Add any project conversations not present in the main endpoint
@@ -1261,7 +1267,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
                   writeFileSync(join(convFilesDirFull, actualName), buffer);
                   zipFiles.push({ path: `${zipPrefix}files/${fname}/${actualName}`, data: buffer });
                   fileMap[ref.fileId] = `../files/${fname}/${actualName}`;
-                  await sleep(DELAY);
+                  await pause();
                 } catch (e) {
                   failedFiles++;
                   failedFileDetails.push(`${ref.filename} (${ref.fileId}): ${e.message}`);
@@ -1302,7 +1308,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
               stats: `${newCount} new · ${skipped} resumed · ${failed.length} failed · ${rate}/min`,
             }));
 
-            await sleep(DELAY); // rate-limit only after an actual API call
+            await pause(); // rate-limit only after an actual API call
 
           } catch (e) {
             failed.push(item.title || "Untitled");
