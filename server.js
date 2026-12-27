@@ -60,14 +60,35 @@ if (DEBUG) {
 
 // ── Debug-aware fetch wrappers ────────────────────────────────────────
 
+// Emergency stop: set when ChatGPT refuses the account itself. Every request after that
+// fails immediately, so nothing more is sent to ChatGPT in this run.
+let abortReason = null;
+let onAbort     = null; // optional callback: (reason) => void
+
+// 401 anywhere, or 403 on anything that isn't a single file, or a 403 web page (bot check)
+function checkAccountBlocked(url, resp) {
+  if (resp.status !== 401 && resp.status !== 403) return;
+  const isFile  = /\/files\/|\/estuary\/|oaiusercontent|\.blob\.core\./.test(url);
+  const isPage  = (resp.headers.get("content-type") || "").includes("text/html");
+  if (resp.status === 401 || !isFile || isPage) {
+    const where = url.replace(/^https:\/\/chatgpt\.com\/(backend|public)-api\//, "").split("?")[0];
+    abortReason = `HTTP ${resp.status}${isPage ? " (web page — likely a bot check)" : ""} on ${where}`;
+    if (onAbort) try { onAbort(abortReason); } catch { /* ignore */ }
+    throw new Error(`STOPPED: ${abortReason}`);
+  }
+}
+
 async function debugFetch(url, options = {}) {
+  if (abortReason) throw new Error(`STOPPED: ${abortReason}`);
   const t0 = Date.now();
   dbg(`FETCH → ${url}`);
   try {
     const resp = await fetch(url, options);
     dbg(`FETCH ← ${url}`, `HTTP ${resp.status} (${Date.now() - t0}ms)`);
+    checkAccountBlocked(url, resp);
     return resp;
   } catch (e) {
+    if (abortReason) throw e;
     dbg(`FETCH ✗ ${url}`, `ERROR: ${e.message} — cause: ${e.cause?.message ?? e.cause ?? "(none)"}`);
     throw e;
   }
@@ -76,7 +97,7 @@ async function debugFetch(url, options = {}) {
 const API_BASE      = "https://chatgpt.com/backend-api";
 const API_BASE_PUB  = "https://chatgpt.com/public-api";
 const PAGE_SIZE  = 100;
-const DELAY      = 1000;  // ms between requests per slot (100ms triggered constant rate limiting)
+const DELAY      = 3000;  // ms between requests per slot: slow and steady, closer to a person clicking
 const HOST       = "127.0.0.1";
 const PORT       = 8523;
 const DEVICE_ID  = randomUUID();
@@ -1028,6 +1049,13 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
       else if (type === "error_msg") log(`ERROR    ${data}`);
     };
 
+    // Emergency stop on 401/403 for the account: log it and tell the page
+    abortReason = null;
+    onAbort = (reason) => {
+      log(`STOPPED  ${reason} — ChatGPT refused the account; no more requests in this run`);
+      try { _send("status", `Stopped: ChatGPT refused the request (${reason}). Nothing more is sent. Check ChatGPT in your browser before restarting.`); } catch { /* ignore */ }
+    };
+
     // Surface rate-limit cooldowns in the UI and main log (not just debug.log)
     onCooldown = (waitMs, attempt, longRest) => {
       const secs = Math.round(waitMs / 1000);
@@ -1125,6 +1153,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
           result.push({ name: fileName, saved: safe });
           if (!local) await sleep(DELAY);
         } catch (e) {
+          if (abortReason) throw e;
           log(`FILEFAIL ${kind.toLowerCase()} "${name}" ${fileName} (${fileId}): ${e.message}`);
           const runs = isPermanentFileError(e.message) ? PENDING_MAX_RUNS : (pending[pKey]?.runs || 0) + 1;
           if (runs >= PENDING_MAX_RUNS) {
@@ -1446,6 +1475,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
         const tasks = allConversations.map((item) => async () => {
           await sem.acquire();
           try {
+            if (abortReason) return; // stopped: don't touch anything else
             const { id: cid, title: rawTitle, projectName } = item;
             const title    = rawTitle || "Untitled";
             const safe     = sanitizeFilename(title);
@@ -1608,6 +1638,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
                   if (!got1) {
                     try { got1 = await downloadFile(ref.fileId, token, ref.filename); }
                     catch (e) {
+                      if (abortReason) throw e;
                       // Files in project chats are sometimes only reachable through the project
                       if (!(projectGizmoId && /^HTTP 403\b/.test(e.message))) throw e;
                       got1 = await downloadFile(ref.fileId, token, ref.filename, null, projectGizmoId);
@@ -1626,6 +1657,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
                   if (isRetry) { failedFiles--; log(`RETRYOK  "${title}" ${ref.filename} (${ref.fileId})`); }
                   if (!local) await sleep(DELAY); // only pause after real API calls
                 } catch (e) {
+                  if (abortReason) throw e;
                   lastError[ref.fileId] = e.message;
                   if (isPermanentFileError(e.message)) {
                     // Gone on ChatGPT (e.g. expired code-interpreter output): record once, never retry
@@ -1718,6 +1750,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
             await sleep(DELAY); // rate-limit only after an actual API call
 
           } catch (e) {
+            if (abortReason) return; // not this conversation's fault; it stays as it was
             failed.push(item.title || "Untitled");
             console.error(`[error] "${item.title}": ${e.message}`);
             log(`FAILED   "${item.title}": ${e.message}`);
@@ -1731,7 +1764,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
     } // end if (doConvs)
 
     // ── Retry failed file downloads (rate limits have usually eased by now) ──
-    if (retryQueue.length) {
+    if (retryQueue.length && !abortReason) {
       log(`RETRY    ${retryQueue.length} conversation(s) with failed files`);
       for (let k = 0; k < retryQueue.length; k++) {
         const item = retryQueue[k];
@@ -1819,6 +1852,13 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
       } catch (e) { log(`INDEX    failed: ${e.message}`); }
     }
 
+    if (abortReason) {
+      sendEvent("error_msg", `Export stopped: ChatGPT refused the request (${abortReason}). ` +
+        `Everything saved so far is kept. Check that ChatGPT works normally in your browser; ` +
+        `if it does, paste a fresh session JSON and restart. If not, wait a day.`);
+      return;
+    }
+
     const projectCount = doProjs ? allProjects.length : 0;
     sendEvent("done", JSON.stringify({
       total,
@@ -1840,6 +1880,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
   } finally {
     if (caffeinate) { try { caffeinate.kill(); } catch { /* ignore */ } global._caffeinate = null; }
     onCooldown = null;     // reset cooldown hook for next run
+    onAbort = null;
     rateLimitHits = [];
     cooldownUntil = 0;
   }
