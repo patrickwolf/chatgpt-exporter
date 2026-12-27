@@ -109,7 +109,15 @@ const BACKOFF_CAP   = 300000; // 5 minutes max
 // Global cooldown — shared across all parallel workers.
 // When ONE request hits 429, ALL subsequent requests wait until cooldownUntil.
 let cooldownUntil = 0;
-let onCooldown    = null; // optional callback: (waitMs, attempt) => void
+let onCooldown    = null; // optional callback: (waitMs, attempt, longRest) => void
+
+// ChatGPT allows a burst of requests, then throttles to ~1/min. Retrying every minute seems to
+// keep it throttled; resting without any requests lets the budget refill. So after several
+// rate limits in a short time, stop all requests for a long rest.
+const LONG_REST_HITS   = 3;               // this many rate limits ...
+const LONG_REST_WINDOW = 5 * 60 * 1000;   // ... within this window ...
+const LONG_REST_MS     = 30 * 60 * 1000;  // ... trigger a rest of this length
+let rateLimitHits = [];
 
 async function waitForCooldown() {
   const now = Date.now();
@@ -123,14 +131,20 @@ async function retryOn429(fn) {
     if (resp.status !== 429) return resp;
     if (attempt === MAX_RETRIES) return resp; // give up after all retries
     const retryAfter = resp.headers.get("retry-after");
-    const waitMs = Math.min(
+    let waitMs = Math.min(
       retryAfter ? parseInt(retryAfter, 10) * 1000 : BACKOFF_BASE * Math.pow(2, attempt),
       BACKOFF_CAP
     );
+    const now = Date.now();
+    if (now < cooldownUntil) { await waitForCooldown(); continue; } // another worker already started a rest
+    rateLimitHits = rateLimitHits.filter((t) => now - t < LONG_REST_WINDOW);
+    rateLimitHits.push(now);
+    const longRest = rateLimitHits.length >= LONG_REST_HITS;
+    if (longRest) { waitMs = LONG_REST_MS; rateLimitHits = []; attempt--; } // a rest doesn't use up a retry
     // Set global cooldown so other workers also pause
-    cooldownUntil = Math.max(cooldownUntil, Date.now() + waitMs);
+    cooldownUntil = Math.max(cooldownUntil, now + waitMs);
     dbg(`429 rate limited — global cooldown ${Math.round(waitMs / 1000)}s (retry ${attempt + 1}/${MAX_RETRIES})`);
-    if (onCooldown) try { onCooldown(waitMs, attempt + 1); } catch { /* ignore */ }
+    if (onCooldown) try { onCooldown(waitMs, attempt + 1, longRest); } catch { /* ignore */ }
     await sleep(waitMs);
   }
 }
@@ -1007,9 +1021,12 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
     };
 
     // Surface rate-limit cooldowns in the UI and main log (not just debug.log)
-    onCooldown = (waitMs, attempt) => {
+    onCooldown = (waitMs, attempt, longRest) => {
       const secs = Math.round(waitMs / 1000);
-      const msg  = `Rate limited by ChatGPT — pausing ${secs}s (retry ${attempt}/${MAX_RETRIES})`;
+      const until = new Date(Date.now() + waitMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      const msg  = longRest
+        ? `Rate limit reached — resting ${Math.round(waitMs / 60000)} min until ${until} so ChatGPT's limit can reset`
+        : `Rate limited by ChatGPT — pausing ${secs}s (retry ${attempt}/${MAX_RETRIES})`;
       log(`RATE     ${msg}`);
       try { _send("status", msg); } catch { /* ignore */ }
     };
@@ -1724,6 +1741,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
   } finally {
     if (caffeinate) { try { caffeinate.kill(); } catch { /* ignore */ } global._caffeinate = null; }
     onCooldown = null;     // reset cooldown hook for next run
+    rateLimitHits = [];
     cooldownUntil = 0;
   }
 }
