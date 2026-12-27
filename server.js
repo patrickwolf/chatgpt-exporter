@@ -304,7 +304,11 @@ async function downloadFile(fileId, token, fallbackName, debugLog, gizmoId) {
     } catch { /* ignore fallback failure */ }
   }
 
-  if (!url) throw new Error(`No download_url (keys: ${Object.keys(meta).join(",")})`);
+  if (!url) {
+    // ChatGPT sometimes answers 200 with an error body instead of a download URL
+    const why = [meta.status, meta.error_code, meta.error_type, meta.error_message].filter(Boolean).join(" / ");
+    throw new Error(`No download_url${why ? `: ${why}` : ` (keys: ${Object.keys(meta).join(",")})`}`);
+  }
   const { buffer, contentType } = await apiFetchBinary(url, token);
   let filename = meta.file_name || meta.name || fallbackName || fileId;
   if (!filename.includes(".") && contentType) {
