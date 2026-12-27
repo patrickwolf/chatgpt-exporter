@@ -797,7 +797,7 @@ function gptUsageSection(jsonDir, gptNames) {
     const name = gptNames.get(gid);
     md += `### ${name || gid}${name ? "" : " *(not one of your GPTs)*"}\n\n`;
     for (const [key, c] of [...chats].sort((a, b) => b[1].answers - a[1].answers)) {
-      md += `- [${c.title.replace(/[\[\]]/g, "")}](html/${encodeURIComponent(key)}.html) — ${c.answers} answer(s)\n`;
+      md += `- [${c.title.replace(/[\[\]]/g, "").replace(/\s+/g, " ")}](html/${encodeURIComponent(key)}.html) — ${c.answers} answer(s)\n`;
     }
     md += "\n";
   }
