@@ -1527,6 +1527,8 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
                   writeFileSync(join(convFilesDirFull, actualName), buffer);
                   zipPut(`${zipPrefix}files/${fname}/${actualName}`, buffer);
                   fileMap[ref.fileId] = `../files/${fname}/${actualName}`;
+                  // Record each file right away, so a stop mid-conversation doesn't re-download it
+                  writeFileSync(join(convFilesDirFull, FILEMAP_NAME), JSON.stringify(fileMap, null, 2), "utf8");
                   got++;
                   if (isRetry) { failedFiles--; log(`RETRYOK  "${title}" ${ref.filename} (${ref.fileId})`); }
                   if (!local) await sleep(DELAY); // only pause after real API calls
