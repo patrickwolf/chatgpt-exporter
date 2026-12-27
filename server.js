@@ -194,6 +194,17 @@ function sanitizeFilename(name, maxLen = 80) {
     .replace(/[<>:"/\\|?*]/g, "_").replace(/^[. ]+|[. ]+$/g, "").slice(0, maxLen) || "untitled";
 }
 
+// A name for a saved file: last path segment only (names can be "user-…/mnt/data/x.png"),
+// unsafe characters replaced, and the extension kept when shortening
+function safeFileName(name, maxLen = 120) {
+  const last = String(name || "").split(/[\\/]/).filter(Boolean).pop() || "file";
+  const clean = sanitizeFilename(last, 1000);
+  if (clean.length <= maxLen) return clean;
+  const dot = clean.lastIndexOf(".");
+  const ext = dot > 0 && clean.length - dot <= 10 ? clean.slice(dot) : "";
+  return clean.slice(0, maxLen - ext.length) + ext;
+}
+
 function stripCitations(str) {
   return str.replace(/\u3010[^\u3011]*\u3011/g, "");
 }
@@ -1176,7 +1187,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
                   const local = dump?.get(fileId, fileName);
                   if (local) fromDump++;
                   const { buffer, filename: dlName } = local || await downloadFile(fileId, token, fileName, null, proj.gizmoId);
-                  const safe = sanitizeFilename(dlName || fileName);
+                  const safe = safeFileName(dlName || fileName);
                   writeFileSync(join(resDir, safe), buffer);
                   zipPut(`projects/${projSafe}/resources/${safe}`, buffer);
                   resMap[fileId] = safe; saveResMap();
@@ -1489,7 +1500,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
                     }
                   }
                   const { filename: dlName, buffer } = got1;
-                  const actualName = deduplicateFilename(dlName || ref.filename, usedNames);
+                  const actualName = deduplicateFilename(safeFileName(dlName || ref.filename), usedNames);
                   fileStats[local ? "fromExport" : "downloaded"]++;
                   log(`FILEOK   "${title}" ${actualName} (${ref.type}, ${kb(buffer.length)}) — ${local ? "copied from official export" : "downloaded"} [${ref.fileId}]`);
                   writeFileSync(join(convFilesDirFull, actualName), buffer);
