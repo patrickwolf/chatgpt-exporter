@@ -162,7 +162,7 @@ The tool uses ChatGPT's internal API endpoints (the same ones the web app uses) 
 - **Session token security** — Your session token grants full access to your ChatGPT account. This tool processes it locally and never transmits it to any third party, but you should **never share your token** with anyone. Treat it like a password.
 - **Your own data** — This tool only accesses your own conversations, projects, and GPTs. It is intended for personal data portability (consistent with GDPR Article 20), not for accessing other users' data.
 - **No affiliation** — This project is not affiliated with, endorsed by, or associated with OpenAI in any way.
-- **Rate limiting** — Excessive use may trigger rate limits or temporary blocks on your ChatGPT account. The tool includes built-in delays to minimize this risk, but no guarantees are made.
+- **Rate limiting** — Excessive use may trigger rate limits or temporary blocks on your ChatGPT account. The tool includes built-in delays to minimize this risk, and stops at once if ChatGPT refuses the account (expired session or bot check), but no guarantees are made.
 - **Data accuracy** — Exported data is provided as-is from the API. The author is not responsible for missing, incomplete, or corrupted exports.
 
 ## Credits
