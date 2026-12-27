@@ -61,12 +61,28 @@ if (DEBUG) {
 
 // ── Debug-aware fetch wrappers ────────────────────────────────────────
 
+// Stop the whole run when ChatGPT refuses the account, instead of sending hundreds more
+// refused requests (which only makes a block more likely). A 401 always means the login is
+// no longer accepted. A 403 on a file can be about that one file (it is skipped), but a 403
+// anywhere else, or a 403 web page (a bot check), is about the account.
+let abortReason = null; // set for the current run once ChatGPT refuses the account
+function checkAccountRefused(url, resp) {
+  if (resp.status !== 401 && resp.status !== 403) return;
+  const isFile = /\/files\/|\/estuary\/|oaiusercontent|\.blob\.core\./.test(url);
+  const isPage = (resp.headers.get("content-type") || "").includes("text/html");
+  if (resp.status === 403 && isFile && !isPage) return;
+  const where = url.replace(/^https:\/\/chatgpt\.com\/(backend|public)-api\//, "").split("?")[0];
+  abortReason = `HTTP ${resp.status}${isPage ? " (a web page, likely a bot check)" : ""} on ${where}`;
+}
+
 async function debugFetch(url, options = {}) {
+  if (abortReason) throw new Error(`Stopped: ${abortReason}`); // no further requests after a refusal
   const t0 = Date.now();
   dbg(`FETCH → ${url}`);
   try {
     const resp = await fetch(url, options);
     dbg(`FETCH ← ${url}`, `HTTP ${resp.status} (${Date.now() - t0}ms)`);
+    checkAccountRefused(url, resp);
     return resp;
   } catch (e) {
     dbg(`FETCH ✗ ${url}`, `ERROR: ${e.message} — cause: ${e.cause?.message ?? e.cause ?? "(none)"}`);
@@ -1017,6 +1033,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
     const log = (msg) => appendFileSync(logPath, `[${new Date().toISOString()}] ${msg}\n`, "utf8");
 
     log(`Export started — output: ${rootDir} — concurrency: ${CONCURRENCY}`);
+    abortReason = null;
 
     officialExport = openOfficialExport(exportOptions?.officialExportDir?.trim());
     if (exportOptions?.officialExportDir?.trim()) {
@@ -1548,6 +1565,11 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
         generateExportIndex(rootDir, allProjects);
         log("INDEX    index.html written");
       } catch (e) { log(`INDEX    failed: ${e.message}`); }
+    }
+
+    if (abortReason) {
+      throw new Error(`ChatGPT refused the request (${abortReason}), so the export stopped. ` +
+        `Saved chats are kept. Log in to chatgpt.com again and paste a fresh session before restarting.`);
     }
 
     const projectCount = doProjs ? allProjects.length : 0;
