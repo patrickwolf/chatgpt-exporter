@@ -112,6 +112,7 @@ Click **Export options** to expand:
 | JSON / Markdown / HTML | Toggle output formats |
 | From / Until | Date range filter (leave empty = export all) |
 | Official ChatGPT export folder | Optional: unzipped "Export data" download from ChatGPT settings; matching files are copied instead of downloaded |
+| Pause between requests | 0.1 s (default) up to about 1 min, varied randomly; for large accounts that keep hitting rate limits, use a long pause with 1 parallel download |
 | Keep computer awake | Prevent sleep during long exports |
 | Create ZIP archive | Bundle output into a `.zip` file |
 
