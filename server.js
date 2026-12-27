@@ -748,6 +748,42 @@ function projectToMarkdown(proj) {
   return md;
 }
 
+// "GPTs used" section for a project: which custom GPTs answered in its saved chats.
+// Each assistant message records the GPT that wrote it in metadata.gizmo_id.
+function gptUsageSection(jsonDir, gptNames) {
+  const usage = new Map(); // gizmoId → Map(fname → { title, answers })
+  let files = [];
+  try { files = readdirSync(jsonDir).filter((f) => f.endsWith(".json")); } catch { /* none saved yet */ }
+  if (!files.length) return `## GPTs used\n\nNo chats of this project are saved yet.\n\n`;
+  for (const f of files) {
+    let convo;
+    try { convo = JSON.parse(readFileSync(join(jsonDir, f), "utf8")); } catch { continue; }
+    for (const node of Object.values(convo.mapping || {})) {
+      const msg = node.message;
+      const gid = msg?.metadata?.gizmo_id;
+      if (!gid || gid.startsWith("g-p-") || msg.author?.role !== "assistant") continue;
+      if (!usage.has(gid)) usage.set(gid, new Map());
+      const chats = usage.get(gid);
+      const key = f.slice(0, -5);
+      if (!chats.has(key)) chats.set(key, { title: convo.title || "Untitled", answers: 0 });
+      chats.get(key).answers++;
+    }
+  }
+  let md = `## GPTs used\n\n`;
+  if (!usage.size) return md + `No custom GPT answered in the ${files.length} saved chat(s) of this project.\n\n`;
+  const total = (chats) => [...chats.values()].reduce((n, c) => n + c.answers, 0);
+  for (const [gid, chats] of [...usage].sort((a, b) => b[1].size - a[1].size || total(b[1]) - total(a[1]))) {
+    const name = gptNames.get(gid);
+    md += `### ${name || gid}${name ? "" : " *(not one of your GPTs)*"}\n\n`;
+    md += `${chats.size} chat(s), ${total(chats)} answer(s) · \`${gid}\`\n\n`;
+    for (const [fname, c] of [...chats].sort((a, b) => b[1].answers - a[1].answers)) {
+      md += `- [${c.title.replace(/[\[\]]/g, "")}](html/${encodeURIComponent(fname)}.html) — ${c.answers} answer(s)\n`;
+    }
+    md += "\n";
+  }
+  return md;
+}
+
 // ── GPT markdown converter ────────────────────────────────────────────
 
 function gptToMarkdown(gizmo, files = []) {
@@ -1841,6 +1877,30 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
         }
         sendEvent("status", summary);
       } catch (e) { log(`REPORT   failed: ${e.message}`); }
+    }
+
+    // ── project-info.md: add which custom GPTs were used in each project ──
+    if (doProjs && allProjects.length) {
+      try {
+        const gptNames = new Map();
+        try {
+          for (const f of readdirSync(gptsDir).filter((f) => f.endsWith(".json"))) {
+            try {
+              const d = JSON.parse(readFileSync(join(gptsDir, f), "utf8"));
+              const g = d.gizmo || d.resource?.gizmo || d;
+              if (g?.id) gptNames.set(g.id, g.display?.name || g.name || g.id);
+            } catch { /* skip */ }
+          }
+        } catch { /* no GPTs exported */ }
+        for (const proj of allProjects) {
+          const projDir = join(rootDir, "projects", sanitizeFilename(proj.name));
+          const infoMd  = projectToMarkdown(proj.gizmo) + gptUsageSection(join(projDir, "json"), gptNames);
+          mkdirSync(projDir, { recursive: true });
+          writeFileSync(join(projDir, "project-info.md"), infoMd, "utf8");
+          zipPut(`projects/${sanitizeFilename(proj.name)}/project-info.md`, infoMd);
+        }
+        log(`GPTUSE   "GPTs used" written to project-info.md of ${allProjects.length} project(s)`);
+      } catch (e) { log(`GPTUSE   failed: ${e.message}`); }
     }
 
     // ── Generate root index.html (always — acts as re-index on resume) ─
