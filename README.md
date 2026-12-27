@@ -16,6 +16,7 @@ OpenAI's built-in data export is slow, gives you a single massive JSON blob, and
 - **3 output formats** — JSON (raw API data), Markdown (readable), HTML (browseable with sidebar)
 - **HTML viewer** — generated `index.html` with ChatGPT-style dark sidebar, project folders, and search
 - **Resume support** — re-run at any time; already-exported conversations are skipped instantly
+- **Official export as file source** — point it at ChatGPT's own unzipped "Export data" download, and files found there are copied instead of downloaded
 - **Parallel downloads** — configurable concurrency (1–10)
 - **Date filter** — export only conversations within a specific date range
 - **ZIP archive** — optionally bundle everything into a single `.zip`
@@ -109,6 +110,7 @@ Click **Export options** to expand:
 | Conversations / Projects / GPTs | Toggle which categories to export |
 | JSON / Markdown / HTML | Toggle output formats |
 | From / Until | Date range filter (leave empty = export all) |
+| Official ChatGPT export folder | Optional: unzipped "Export data" download from ChatGPT settings; matching files are copied instead of downloaded |
 | Keep computer awake | Prevent sleep during long exports |
 | Create ZIP archive | Bundle output into a `.zip` file |
 
