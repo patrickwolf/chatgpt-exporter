@@ -599,7 +599,7 @@ function projectToMarkdown(proj) {
 
 // ── GPT markdown converter ────────────────────────────────────────────
 
-function gptToMarkdown(gizmo) {
+function gptToMarkdown(gizmo, files = []) {
   const display  = gizmo.display || {};
   const name     = display.name        || gizmo.name || "Untitled GPT";
   const desc     = display.description || "";
@@ -638,8 +638,15 @@ function gptToMarkdown(gizmo) {
     md += "\n";
   }
 
+  if (files.length) {
+    md += `## Knowledge files\n\n`;
+    for (const f of files) md += f.path ? `- [${f.name}](${f.path})\n` : `- ${f.name} *(could not be downloaded)*\n`;
+    md += "\n";
+  }
+
   return md;
 }
+
 
 // ── Export index (root index.html) ───────────────────────────────────
 
@@ -918,12 +925,40 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
             const name   = gizmo.display?.name || gizmo.name || id;
             const safe   = sanitizeFilename(name);
             const fname  = `${safe}_${id.slice(0, 8)}`;
-            const mdPath = join(gptsDir, `${fname}.md`);
-            if (!existsSync(mdPath)) {
-              const mdStr = gptToMarkdown(gizmo);
-              writeFileSync(mdPath, mdStr, "utf8");
+            // The .json (full details) is written once all knowledge files are saved: it marks the GPT as done.
+            // shortcut: while a knowledge file fails, the GPT and its files are fetched again each run (GPTs are few)
+            const jsonPath = join(gptsDir, `${fname}.json`);
+            if (!existsSync(jsonPath)) try {
+              // The list has only a summary; the details have the instructions and knowledge files
+              const detail = await apiGet(`gizmos/${id}`, token);
+              const full   = detail.gizmo ? { ...gizmo, ...detail.gizmo } : gizmo;
+              const files  = [];
+              let allSaved = true;
+              for (const f of detail.files || []) {
+                const rawId  = f.file_id || f.id || "";
+                const fileId = rawId.startsWith("file") ? rawId : `file-${rawId}`;
+                const fName  = f.name || f.filename || rawId;
+                sendEvent("status", `GPT "${name}" — downloading knowledge file ${files.length + 1}/${detail.files.length}: ${fName}`);
+                try {
+                  const { buffer, filename: dlName } = await downloadFile(fileId, token, fName, null, id);
+                  const saveName = sanitizeFilename(dlName || fName, 120);
+                  mkdirSync(join(gptsDir, fname), { recursive: true });
+                  writeFileSync(join(gptsDir, fname, saveName), buffer);
+                  zipFiles.push({ path: `gpts/${fname}/${saveName}`, data: buffer });
+                  files.push({ name: fName, path: `${encodeURIComponent(fname)}/${encodeURIComponent(saveName)}` });
+                  await sleep(DELAY);
+                } catch (e) {
+                  allSaved = false;
+                  files.push({ name: fName });
+                  log(`GPT      "${name}" knowledge file failed: ${fName}: ${e.message}`);
+                }
+              }
+              const mdStr = gptToMarkdown(full, files);
+              writeFileSync(join(gptsDir, `${fname}.md`), mdStr, "utf8");
               zipFiles.push({ path: `gpts/${fname}.md`, data: mdStr });
-            }
+              if (allSaved) writeFileSync(jsonPath, JSON.stringify(detail, null, 2), "utf8");
+              await sleep(DELAY);
+            } catch (e) { log(`GPT      "${name}" failed: ${e.message}`); } // next GPT; tried again next run
             gptCount++;
           }
           cursor = data.list?.cursor || data.cursor || data.next_cursor || null;
