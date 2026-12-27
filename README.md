@@ -16,7 +16,6 @@ OpenAI's built-in data export is slow, gives you a single massive JSON blob, and
 - **3 output formats** — JSON (raw API data), Markdown (readable), HTML (browseable with sidebar)
 - **HTML viewer** — generated `index.html` with ChatGPT-style dark sidebar, project folders, and search
 - **Resume support** — re-run at any time; already-exported conversations are skipped instantly, and files that failed to download are tried again (each files folder keeps a `_filemap.json`; files ChatGPT reports as gone are not retried)
-- **Resume support** — re-run at any time; already-exported conversations are skipped instantly
 - **Official export as file source** — point it at ChatGPT's own unzipped "Export data" download, and files found there are copied instead of downloaded
 - **Parallel downloads** — configurable concurrency (1–10)
 - **Date filter** — export only conversations within a specific date range
