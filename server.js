@@ -667,7 +667,7 @@ function projectToMarkdown(proj) {
 
 // ── GPT markdown converter ────────────────────────────────────────────
 
-function gptToMarkdown(gizmo) {
+function gptToMarkdown(gizmo, files = []) {
   const display  = gizmo.display || {};
   const name     = display.name        || gizmo.name || "Untitled GPT";
   const desc     = display.description || "";
@@ -706,6 +706,43 @@ function gptToMarkdown(gizmo) {
     md += "\n";
   }
 
+  if (files.length) {
+    md += `## Knowledge files\n\n`;
+    for (const f of files) md += f.path ? `- [${f.name}](${f.path})\n` : `- ${f.name} *(could not be downloaded)*\n`;
+    md += "\n";
+  }
+
+  return md;
+}
+
+// "GPTs used" section for project-info.md: which custom GPTs answered in the project's saved chats.
+// Each assistant message carries the GPT that wrote it in metadata.gizmo_id.
+function gptUsageSection(jsonDir, gptNames) {
+  const usage = new Map(); // gizmoId → Map(chat file name → { title, answers })
+  let files = [];
+  try { files = readdirSync(jsonDir).filter((f) => f.endsWith(".json")); } catch { /* none saved yet */ }
+  for (const f of files) {
+    let convo;
+    try { convo = JSON.parse(readFileSync(join(jsonDir, f), "utf8")); } catch { continue; }
+    for (const node of Object.values(convo.mapping || {})) {
+      const gid = node.message?.metadata?.gizmo_id;
+      if (!gid || gid.startsWith("g-p-") || node.message.author?.role !== "assistant") continue; // g-p- = the project itself
+      if (!usage.has(gid)) usage.set(gid, new Map());
+      const chats = usage.get(gid), key = f.slice(0, -5);
+      if (!chats.has(key)) chats.set(key, { title: convo.title || "Untitled", answers: 0 });
+      chats.get(key).answers++;
+    }
+  }
+  let md = `## GPTs used\n\n`;
+  if (!usage.size) return md + `No custom GPT answered in the ${files.length} saved chat(s) of this project.\n`;
+  for (const [gid, chats] of [...usage].sort((a, b) => b[1].size - a[1].size)) {
+    const name = gptNames.get(gid);
+    md += `### ${name || gid}${name ? "" : " *(not one of your GPTs)*"}\n\n`;
+    for (const [key, c] of [...chats].sort((a, b) => b[1].answers - a[1].answers)) {
+      md += `- [${c.title.replace(/[\[\]]/g, "")}](html/${encodeURIComponent(key)}.html) — ${c.answers} answer(s)\n`;
+    }
+    md += "\n";
+  }
   return md;
 }
 
@@ -964,6 +1001,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
 
     // ── Export GPTs ──────────────────────────────────────────────────
     let gptCount = 0;
+    const gptNames = new Map(); // GPT id → name, for "GPTs used" in project-info.md
     if (doGpts) {
       try {
         sendEvent("status", "Fetching your GPTs...");
@@ -986,12 +1024,41 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
             const name   = gizmo.display?.name || gizmo.name || id;
             const safe   = sanitizeFilename(name);
             const fname  = `${safe}_${id.slice(0, 8)}`;
-            const mdPath = join(gptsDir, `${fname}.md`);
-            if (!existsSync(mdPath)) {
-              const mdStr = gptToMarkdown(gizmo);
-              writeFileSync(mdPath, mdStr, "utf8");
+            gptNames.set(id, name);
+            // The .json (full details) is written once all knowledge files are saved: it marks the GPT as done.
+            // shortcut: while a knowledge file fails, the GPT and its files are fetched again each run (GPTs are few)
+            const jsonPath = join(gptsDir, `${fname}.json`);
+            if (!existsSync(jsonPath)) try {
+              // The list has only a summary; the details have the instructions and knowledge files
+              const detail = await apiGet(`gizmos/${id}`, token);
+              const full   = detail.gizmo ? { ...gizmo, ...detail.gizmo } : gizmo;
+              const files  = [];
+              let allSaved = true;
+              for (const f of detail.files || []) {
+                const rawId  = f.file_id || f.id || "";
+                const fileId = rawId.startsWith("file") ? rawId : `file-${rawId}`;
+                const fName  = f.name || f.filename || rawId;
+                sendEvent("status", `GPT "${name}" — downloading knowledge file ${files.length + 1}/${detail.files.length}: ${fName}`);
+                try {
+                  const { buffer, filename: dlName } = await downloadFile(fileId, token, fName, null, id);
+                  const saveName = sanitizeFilename(dlName || fName, 120);
+                  mkdirSync(join(gptsDir, fname), { recursive: true });
+                  writeFileSync(join(gptsDir, fname, saveName), buffer);
+                  zipFiles.push({ path: `gpts/${fname}/${saveName}`, data: buffer });
+                  files.push({ name: fName, path: `${encodeURIComponent(fname)}/${encodeURIComponent(saveName)}` });
+                  await sleep(DELAY);
+                } catch (e) {
+                  allSaved = false;
+                  files.push({ name: fName });
+                  log(`GPT      "${name}" knowledge file failed: ${fName}: ${e.message}`);
+                }
+              }
+              const mdStr = gptToMarkdown(full, files);
+              writeFileSync(join(gptsDir, `${fname}.md`), mdStr, "utf8");
               zipFiles.push({ path: `gpts/${fname}.md`, data: mdStr });
-            }
+              if (allSaved) writeFileSync(jsonPath, JSON.stringify(detail, null, 2), "utf8");
+              await sleep(DELAY);
+            } catch (e) { log(`GPT      "${name}" failed: ${e.message}`); } // next GPT; tried again next run
             gptCount++;
           }
           cursor = data.list?.cursor || data.cursor || data.next_cursor || null;
@@ -1406,6 +1473,19 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
         await Promise.all(tasks.map((t) => t()));
       } // end if (total > 0)
     } // end if (doConvs)
+
+    // ── project-info.md: add which custom GPTs answered in each project (needs the chats saved above) ──
+    if (doProjs) {
+      for (const proj of allProjects) {
+        const projDir = join(rootDir, "projects", sanitizeFilename(proj.name));
+        try {
+          const infoMd = projectToMarkdown(proj.gizmo) + gptUsageSection(join(projDir, "json"), gptNames);
+          writeFileSync(join(projDir, "project-info.md"), infoMd, "utf8");
+          const i = zipFiles.findIndex((f) => f.path === `projects/${sanitizeFilename(proj.name)}/project-info.md`);
+          if (i >= 0) zipFiles[i].data = infoMd;
+        } catch (e) { log(`PROJECT  "${proj.name}" GPTs used: ${e.message}`); }
+      }
+    }
 
     // ── Build ZIP (optional) ─────────────────────────────────────────
     if (createZip) {
