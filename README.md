@@ -12,7 +12,7 @@ OpenAI's built-in data export is slow, gives you a single massive JSON blob, and
 
 - **Conversations** — full message history with code blocks, images, and file attachments
 - **Projects** — metadata, instructions, uploaded resources (PDFs, documents), and all project conversations organized in subfolders
-- **Custom GPTs** — name, description, instructions, tools, and conversation starters
+- **Custom GPTs** — name, description, instructions, tools, conversation starters, and knowledge files; each project's `project-info.md` lists which GPTs answered in its chats
 - **3 output formats** — JSON (raw API data), Markdown (readable), HTML (browseable with sidebar)
 - **HTML viewer** — generated `index.html` with ChatGPT-style dark sidebar, project folders, and search
 - **Resume support** — re-run at any time; already-exported conversations are skipped instantly
