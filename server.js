@@ -270,7 +270,45 @@ function extractFileReferences(convo) {
   return refs;
 }
 
+// ChatGPT's own data export (Settings → Data controls → Export data), unzipped: files are
+// stored as <fileId>.dat, original names in conversation_asset_file_names.json. Files found
+// there are copied instead of downloaded, which saves many rate-limited requests.
+let officialExport = null; // set by runExport for the current run
+function openOfficialExport(dir) {
+  if (!dir || !existsSync(dir)) return null;
+  let names = {};
+  try { names = JSON.parse(readFileSync(join(dir, "conversation_asset_file_names.json"), "utf8")); } catch { /* names optional */ }
+  const dats = new Set(readdirSync(dir).filter((f) => f.endsWith(".dat")));
+  return {
+    dir, fileCount: dats.size, copied: 0,
+    // → { filename, buffer }, or null when the export doesn't have this file.
+    // The name comes from outside: callers pass it through safeFileName before writing.
+    get(fileId, fallbackName) {
+      if (!dats.has(`${fileId}.dat`)) return null;
+      const buffer = readFileSync(join(dir, `${fileId}.dat`));
+      let filename = names[`${fileId}.dat`] || fallbackName || fileId;
+      if (!/\.[a-z0-9]{2,5}$/i.test(filename)) filename += sniffExt(buffer);
+      this.copied++;
+      return { filename, buffer };
+    },
+  };
+}
+// The export has no file types: guess the extension from the first bytes
+function sniffExt(buf) {
+  const h = buf.subarray(0, 12).toString("latin1");
+  if (h.startsWith("\x89PNG")) return ".png";
+  if (buf[0] === 0xff && buf[1] === 0xd8) return ".jpg";
+  if (h.startsWith("GIF8")) return ".gif";
+  if (h.startsWith("RIFF") && h.slice(8, 12) === "WEBP") return ".webp";
+  if (h.startsWith("%PDF")) return ".pdf";
+  if (h.startsWith("PK")) return ".zip";
+  return "";
+}
+
 async function downloadFile(fileId, token, fallbackName, debugLog, gizmoId) {
+  const local = officialExport?.get(fileId, fallbackName);
+  if (local) return local;
+
   // For project files: use download endpoint with gizmo_id query parameter
   if (gizmoId) {
     try {
@@ -912,6 +950,15 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
 
     log(`Export started — output: ${rootDir} — concurrency: ${CONCURRENCY}`);
 
+    officialExport = openOfficialExport(exportOptions?.officialExportDir?.trim());
+    if (exportOptions?.officialExportDir?.trim()) {
+      const msg = officialExport
+        ? `Using official ChatGPT export: ${officialExport.dir} (${officialExport.fileCount} files) — matching files are copied, not downloaded`
+        : `Official export folder not found: ${exportOptions.officialExportDir} — downloading everything`;
+      log(msg);
+      sendEvent("status", msg);
+    }
+
     const _send = sendEvent;
     sendEvent = (type, data) => {
       _send(type, data);
@@ -1371,6 +1418,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
     }
 
     const projectCount = doProjs ? allProjects.length : 0;
+    if (officialExport) log(`${officialExport.copied} file(s) copied from the official export`);
     sendEvent("done", JSON.stringify({
       total,
       succeeded: newCount,
