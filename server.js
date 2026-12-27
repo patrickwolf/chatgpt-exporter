@@ -102,6 +102,8 @@ const CONFIG_NAME = "_config.json";
 const CONFIG_DEFAULTS = {
   pauseBetweenRequestsSeconds: 3,  // wait after every request to ChatGPT ...
   pauseRandomExtraSeconds: 5,      // ... plus a random 0..N extra, so there is no fixed rhythm
+  breakEveryMinutes: 10,           // a short break about every N minutes (8–12 for 10; 0 = none) ...
+  breakSeconds: 60,                // ... lasting about this long (45–75 s for 60)
   restAfterRateLimits: 3,          // this many rate limits ... (0 = never rest)
   restWindowMinutes: 5,            // ... within this many minutes ...
   restMinutes: 30,                 // ... stop all requests for this long ...
@@ -113,6 +115,8 @@ const CONFIG_HELP = {
   _help: "Changes are picked up within a few seconds while the export runs; no restart needed.",
   pauseBetweenRequestsSeconds: "Minimum wait after every request to ChatGPT. Higher = gentler, slower.",
   pauseRandomExtraSeconds: "Random extra wait (0 to this many seconds) added to every pause, so requests have no fixed rhythm.",
+  breakEveryMinutes: "Take a short break about every this many minutes (randomly 80–120%), like a person would. 0 = no breaks.",
+  breakSeconds: "Length of each short break in seconds (randomly 75–125%).",
   restAfterRateLimits: "After this many rate limits within restWindowMinutes, rest. 0 = never rest.",
   restWindowMinutes: "Time window for counting rate limits.",
   restMinutes: "Minimum length of a rest. Changing it also shortens or extends a rest in progress.",
@@ -145,10 +149,26 @@ function cfg() {
   }
   return config;
 }
-// Pause after a request: the minimum plus a random extra, different every time
+// Pause after a request: the minimum plus a random extra, different every time,
+// and about every breakEveryMinutes a short break on top
+let nextBreakAt = 0;  // when the next short break is due (0 = not scheduled yet)
+let onBreak     = null; // (breakMs) => void
+const vary = (lo, hi) => lo + Math.random() * (hi - lo);
 const delayMs = () => {
   const c = cfg();
-  return Math.round((c.pauseBetweenRequestsSeconds + Math.random() * c.pauseRandomExtraSeconds) * 1000);
+  let ms = (c.pauseBetweenRequestsSeconds + Math.random() * c.pauseRandomExtraSeconds) * 1000;
+  if (c.breakEveryMinutes > 0) {
+    const now = Date.now();
+    if (nextBreakAt && now >= nextBreakAt) {
+      const breakMs = c.breakSeconds * 1000 * vary(0.75, 1.25);
+      ms += breakMs;
+      nextBreakAt = 0;
+      if (onBreak) try { onBreak(breakMs); } catch { /* ignore */ }
+    }
+    // shortcut: with several parallel downloads only the worker that hits the break pauses; fine at concurrency 1
+    if (!nextBreakAt) nextBreakAt = now + ms + c.breakEveryMinutes * 60000 * vary(0.8, 1.2);
+  }
+  return Math.round(ms);
 };
 
 function initConfig(rootDir) {
@@ -1161,9 +1181,16 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
 
     log(`Export started — output: ${rootDir} — concurrency: ${CONCURRENCY}`);
     onConfigChange = (m) => { log(`CONFIG   ${m}`); try { sendEvent("status", m.charAt(0).toUpperCase() + m.slice(1)); } catch {} };
+    nextBreakAt = 0;
+    onBreak = (ms) => {
+      const m = `Short break — ${Math.round(ms / 1000)}s`;
+      log(`BREAK    ${m}`);
+      try { sendEvent("status", m); } catch { /* ignore */ }
+    };
     {
       const c = initConfig(rootDir);
       const line = `pause ${c.pauseBetweenRequestsSeconds}–${c.pauseBetweenRequestsSeconds + c.pauseRandomExtraSeconds}s · ` +
+        (c.breakEveryMinutes > 0 ? `break ~${c.breakSeconds}s every ~${c.breakEveryMinutes} min · ` : "") +
         `rest ${c.restMinutes}–${c.restMinutes + c.restRandomExtraMinutes} min after ${c.restAfterRateLimits} rate limits in ${c.restWindowMinutes} min · ` +
         `${c.maxRetriesPerRequest} retries · give up files after ${c.giveUpFileAfterRuns} runs`;
       log(`CONFIG   ${join(rootDir, CONFIG_NAME)}: ${line}`);
@@ -2036,6 +2063,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
     if (caffeinate) { try { caffeinate.kill(); } catch { /* ignore */ } global._caffeinate = null; }
     onCooldown = null;     // reset cooldown hook for next run
     onConfigChange = null;
+    onBreak = null;
     onAbort = null;
     rateLimitHits = [];
     cooldownUntil = 0;
