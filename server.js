@@ -203,7 +203,18 @@ async function waitForCooldown() {
   while (cooldownUntil > Date.now()) await sleep(Math.min(5000, cooldownUntil - Date.now()));
 }
 
-async function retryOn429(fn) {
+// What kind of request a URL is, for the rate-limit log
+function requestType(url = "") {
+  const path = url.replace(/^https:\/\/chatgpt\.com\/(backend|public)-api\//, "");
+  if (/\/files\/|^files\/|\/estuary\/|oaiusercontent|\.blob\.core\./.test(url)) return { type: "file", path: path.split("?")[0] };
+  if (path.startsWith("conversation/")) return { type: "conversation", path: path.split("?")[0] };
+  if (path.startsWith("conversations")) return { type: "chat list", path: path.includes("is_archived=true") ? "conversations (archived)" : "conversations" };
+  if (path.startsWith("gizmos/discovery") || /^gizmos\/g-(?!p-)/.test(path)) return { type: "GPT", path: path.split("?")[0] };
+  if (path.startsWith("gizmos/")) return { type: "project", path: path.split("?")[0] };
+  return { type: "other", path: path.split("?")[0] };
+}
+
+async function retryOn429(fn, url) {
   for (let attempt = 0; attempt <= cfg().maxRetriesPerRequest; attempt++) {
     await waitForCooldown(); // respect any active global cooldown
     const resp = await fn();
@@ -225,7 +236,7 @@ async function retryOn429(fn) {
     // Set global cooldown so other workers also pause
     cooldownUntil = Math.max(cooldownUntil, now + waitMs);
     dbg(`429 rate limited — global cooldown ${Math.round(waitMs / 1000)}s (retry ${attempt + 1}/${cfg().maxRetriesPerRequest})`);
-    if (onCooldown) try { onCooldown(waitMs, attempt + 1, longRest); } catch { /* ignore */ }
+    if (onCooldown) try { onCooldown(waitMs, attempt + 1, longRest, requestType(url)); } catch { /* ignore */ }
     if (longRest) {
       // Sleep in steps so a changed restMinutes in the settings file takes effect during the rest
       let restMin = cfg().restMinutes;
@@ -235,7 +246,7 @@ async function retryOn429(fn) {
         if (cfg().restMinutes !== restMin) {
           restMin = cfg().restMinutes;
           cooldownUntil = endOf();
-          if (onCooldown) try { onCooldown(Math.max(0, cooldownUntil - Date.now()), attempt + 1, true); } catch { /* ignore */ }
+          if (onCooldown) try { onCooldown(Math.max(0, cooldownUntil - Date.now()), attempt + 1, true, requestType(url)); } catch { /* ignore */ }
         }
       }
     } else {
@@ -247,7 +258,7 @@ async function retryOn429(fn) {
 async function apiGet(path, token) {
   const resp = await retryOn429(() => debugFetch(`${API_BASE}/${path}`, {
     headers: { ...HEADERS, Authorization: `Bearer ${token}` },
-  }));
+  }), `${API_BASE}/${path}`);
   if (!resp.ok) {
     const body = await resp.text().catch(() => "");
     throw new Error(`HTTP ${resp.status}: ${body.slice(0, 300)}`);
@@ -258,7 +269,7 @@ async function apiGet(path, token) {
 async function apiFetchBinary(url, token) {
   const h = { ...HEADERS, Accept: "*/*" };
   if (token) h.Authorization = `Bearer ${token}`;
-  const resp = await retryOn429(() => debugFetch(url, { headers: h }));
+  const resp = await retryOn429(() => debugFetch(url, { headers: h }), url);
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   const buffer = Buffer.from(await resp.arrayBuffer());
   const contentType = resp.headers.get("content-type") || "";
@@ -1176,13 +1187,14 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
     };
 
     // Surface rate-limit cooldowns in the UI and main log (not just debug.log)
-    onCooldown = (waitMs, attempt, longRest) => {
+    onCooldown = (waitMs, attempt, longRest, req) => {
       const secs = Math.round(waitMs / 1000);
       const until = new Date(Date.now() + waitMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       const msg  = longRest
         ? `Rate limit reached — resting ${Math.round(waitMs / 60000)} min until ${until} so ChatGPT's limit can reset`
         : `Rate limited by ChatGPT — pausing ${secs}s (retry ${attempt}/${cfg().maxRetriesPerRequest})`;
-      log(`RATE     ${msg}`);
+      const what = req ? ` [${req.type}: ${req.path}]` : "";
+      log(`RATE     ${msg}${what}`);
       try { _send("status", msg); } catch { /* ignore */ }
     };
 
@@ -1326,7 +1338,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
           const qs   = `limit=20${cursor ? "&cursor=" + encodeURIComponent(cursor) : ""}`;
           const data = await retryOn429(() => debugFetch(`${API_BASE_PUB}/gizmos/discovery/mine?${qs}`, {
             headers: { ...HEADERS, Authorization: `Bearer ${token}` },
-          })).then(async (r) => {
+          }), `${API_BASE_PUB}/gizmos/discovery/mine?${qs}`).then(async (r) => {
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
             return r.json();
           });
@@ -1378,7 +1390,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
           const qs   = `owned_only=true&conversations_per_gizmo=0&limit=20${cursor ? "&cursor=" + encodeURIComponent(cursor) : ""}`;
           const data = await retryOn429(() => debugFetch(`${API_BASE}/gizmos/snorlax/sidebar?${qs}`, {
             headers: { ...HEADERS, Authorization: `Bearer ${token}` },
-          })).then(async (r) => {
+          }), `${API_BASE}/gizmos/snorlax/sidebar?${qs}`).then(async (r) => {
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
             return r.json();
           });
