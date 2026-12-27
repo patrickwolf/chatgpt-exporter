@@ -76,7 +76,7 @@ async function debugFetch(url, options = {}) {
 const API_BASE      = "https://chatgpt.com/backend-api";
 const API_BASE_PUB  = "https://chatgpt.com/public-api";
 const PAGE_SIZE  = 100;
-const DELAY      = 100;   // ms between requests per slot (was 500ms)
+const DELAY      = 1000;  // ms between requests per slot (100ms triggered constant rate limiting)
 const HOST       = "127.0.0.1";
 const PORT       = 8523;
 const DEVICE_ID  = randomUUID();
@@ -190,7 +190,8 @@ function safeDate(ct) {
 }
 
 function sanitizeFilename(name, maxLen = 80) {
-  return name.replace(/[<>:"/\\|?*]/g, "_").replace(/^[. ]+|[. ]+$/g, "").slice(0, maxLen) || "untitled";
+  return name.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/\s{2,}/g, " ")   // newlines/tabs in titles
+    .replace(/[<>:"/\\|?*]/g, "_").replace(/^[. ]+|[. ]+$/g, "").slice(0, maxLen) || "untitled";
 }
 
 function stripCitations(str) {
@@ -226,6 +227,9 @@ function extractFileReferences(convo) {
       for (const part of msg.content.parts) {
         if (part?.content_type === "image_asset_pointer" && part.asset_pointer) {
           const match = part.asset_pointer.match(/^(?:file-service|sediment):\/\/(.+)$/);
+          // "<hash>#file_…#p_0.….jpg" = page preview of an uploaded PDF/document: not downloadable,
+          // and the document itself is saved as an attachment
+          if (match && match[1].includes("#")) continue;
           if (match && !seen.has(match[1])) {
             seen.add(match[1]);
             refs.push({ fileId: match[1], filename: part.metadata?.dalle?.prompt ? "dalle_image.png" : "image.png", type: "image" });
@@ -300,6 +304,90 @@ async function downloadFile(fileId, token, fallbackName, debugLog, gizmoId) {
   return { filename, buffer };
 }
 
+// Downloaded image paths in a tool message (where generated images live)
+function toolImagePaths(msg, fileMap) {
+  const paths = [];
+  for (const part of msg.content?.parts || []) {
+    if (part?.content_type !== "image_asset_pointer" || !part.asset_pointer) continue;
+    const match = part.asset_pointer.match(/^(?:file-service|sediment):\/\/(.+)$/);
+    if (match && fileMap[match[1]]) paths.push(fileMap[match[1]]);
+  }
+  return paths;
+}
+
+// Per-conversation fileId → relative path map, saved next to the downloaded files
+const FILEMAP_NAME = "_filemap.json";
+function readFileMap(dir) {
+  try { return JSON.parse(readFileSync(join(dir, FILEMAP_NAME), "utf8")); } catch { return {}; }
+}
+// Image/attachment refs not yet on disk (citations excluded: they often can't be downloaded).
+// A null entry in the map means "gave up after repeated failures" and counts as handled.
+function missingFileRefs(convo, convFilesDirFull) {
+  const map = readFileMap(convFilesDirFull);
+  return extractFileReferences(convo).filter((r) =>
+    r.type !== "citation" &&
+    !(r.fileId in map && (map[r.fileId] === null || existsSync(join(convFilesDirFull, basename(map[r.fileId]))))));
+}
+
+// Timestamps come as epoch seconds (conversation) or ISO strings (list): normalise to ms
+function timeMs(t) {
+  if (typeof t === "number") return t > 1e10 ? t : t * 1000;
+  if (typeof t === "string") return Date.parse(t) || 0;
+  return 0;
+}
+
+// Guess a file extension from its first bytes (dump files are stored as .dat)
+function sniffExt(buf) {
+  const h = buf.subarray(0, 12).toString("latin1");
+  if (h.startsWith("\x89PNG")) return ".png";
+  if (buf[0] === 0xff && buf[1] === 0xd8) return ".jpg";
+  if (h.startsWith("GIF8")) return ".gif";
+  if (h.startsWith("RIFF") && h.slice(8, 12) === "WEBP") return ".webp";
+  if (h.startsWith("%PDF")) return ".pdf";
+  if (h.startsWith("PK")) return ".zip";
+  return "";
+}
+
+// Official ChatGPT data export ("Export data" in settings): files are stored as <fileId>.dat,
+// with original names in conversation_asset_file_names.json. Used to avoid API downloads.
+function openDump(dumpDir) {
+  if (!dumpDir || !existsSync(dumpDir)) return null;
+  let names = {};
+  try { names = JSON.parse(readFileSync(join(dumpDir, "conversation_asset_file_names.json"), "utf8")); } catch {}
+  const dats = new Set(readdirSync(dumpDir).filter((f) => f.endsWith(".dat")));
+  return {
+    dir: dumpDir,
+    fileCount: dats.size,
+    // → { filename, buffer } or null when the dump doesn't have this file
+    get(fileId, fallbackName) {
+      const dat = `${fileId}.dat`;
+      if (!dats.has(dat)) return null;
+      const buffer = readFileSync(join(dumpDir, dat));
+      let filename = names[dat] || fallbackName || fileId;
+      if (!/\.[a-z0-9]{2,5}$/i.test(filename)) filename += sniffExt(buffer);
+      return { filename, buffer };
+    },
+    // conversation id → title, for the completeness report
+    conversations() {
+      const out = new Map();
+      for (const f of readdirSync(dumpDir).filter((f) => /^conversations(-\d+)?\.json$/.test(f))) {
+        try { for (const c of JSON.parse(readFileSync(join(dumpDir, f), "utf8"))) out.set(c.id || c.conversation_id, c.title || "Untitled"); } catch {}
+      }
+      return out;
+    },
+  };
+}
+
+// ChatGPT says the file is gone or not allowed: retrying won't help
+function isPermanentFileError(msg) {
+  return /^HTTP (403|404|410|422)\b/.test(msg || "");
+}
+
+// Conversations with missing files, kept on disk across runs and processed first on restart
+const PENDING_NAME     = "_pending-files.json";
+const PENDING_MAX_RUNS = 5; // give up on a file after this many runs without success
+const UNAVAILABLE_NAME = "_unavailable-files.json"; // permanent record of files given up on
+
 // ── Markdown converter ───────────────────────────────────────────────
 
 function conversationToMarkdown(convo, fileMap = {}) {
@@ -324,7 +412,14 @@ function conversationToMarkdown(convo, fileMap = {}) {
       if (msg?.content?.parts) {
         const role        = msg.author?.role || "unknown";
         const contentType = msg.content?.content_type || "text";
-        if (role === "system" || role === "tool") { queue.push(...(node.children || [])); continue; }
+        if (role === "system") { queue.push(...(node.children || [])); continue; }
+        if (role === "tool") {
+          // Tool output is internal, except generated images (DALL·E / GPT-4o image gen)
+          const imgs = toolImagePaths(msg, fileMap);
+          if (imgs.length) lines.push(`## Assistant\n\n${imgs.map((p) => `![image](${p})`).join("\n")}\n`);
+          queue.push(...(node.children || []));
+          continue;
+        }
         if (role === "assistant" && contentType !== "text") { queue.push(...(node.children || [])); continue; }
 
         const textParts = [];
@@ -401,7 +496,11 @@ function conversationToHtml(convo, fileMap = {}, allConversations = [], currentF
           }
         }
         const text = stripCitations(textParts.join("\n")).trim();
-        if (text || imageParts.length || attachments.length) {
+        if (role === "tool" && imageParts.length) {
+          // Generated images: show them as a visible assistant message, not hidden as tool output
+          messages.push({ role: "assistant", text: "", images: imageParts, attachments: [], isInternal: false, contentType });
+          if (text) messages.push({ role, text, images: [], attachments: [], isInternal, contentType });
+        } else if (text || imageParts.length || attachments.length) {
           messages.push({ role, text, images: imageParts, attachments, isInternal, contentType });
         }
       }
@@ -871,7 +970,15 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
     mkdirSync(logsDir, { recursive: true });
     const logTs   = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
     const logPath = join(logsDir, `export-${logTs}.log`);
-    const log = (msg) => appendFileSync(logPath, `[${new Date().toISOString()}] ${msg}\n`, "utf8");
+    // Per-run log, plus logs/latest.log with the same content for the current run
+    const latestLogPath = join(logsDir, "latest.log");
+    writeFileSync(latestLogPath, "", "utf8");
+    const log = (msg) => {
+      const line = `[${new Date().toISOString()}] ${msg}\n`;
+      appendFileSync(logPath, line, "utf8");
+      try { appendFileSync(latestLogPath, line, "utf8"); } catch { /* non-fatal */ }
+    };
+    const kb = (n) => n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
 
     log(`Export started — output: ${rootDir} — concurrency: ${CONCURRENCY}`);
 
@@ -893,6 +1000,35 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
     };
 
     const zipFiles = [];
+    // Add or replace a ZIP entry (a retry rewrites files already added)
+    const zipPut = (path, data) => {
+      const i = zipFiles.findIndex((f) => f.path === path);
+      if (i >= 0) zipFiles[i] = { path, data }; else zipFiles.push({ path, data });
+    };
+    // Conversations whose file downloads failed, retried once at the end of the run
+    const retryQueue = [];
+    // Same list on disk: { convId: { title, runs } }
+    const pendingPath = join(rootDir, PENDING_NAME);
+    let pending = {};
+    try { pending = JSON.parse(readFileSync(pendingPath, "utf8")); } catch { /* none yet */ }
+    const savePending = () => writeFileSync(pendingPath, JSON.stringify(pending, null, 2), "utf8");
+    // Official data export, if given: files are copied from there instead of downloaded
+    const dump = openDump(exportOptions?.dumpDir?.trim());
+    let fromDump = 0, unavailableNow = 0;
+    if (exportOptions?.dumpDir?.trim()) {
+      log(dump ? `DUMP     using ${dump.dir} (${dump.fileCount} files)` : `DUMP     folder not found: ${exportOptions.dumpDir}`);
+      if (dump) sendEvent("status", `Using official export: ${dump.dir} (${dump.fileCount} files) — matching files are copied, not downloaded`);
+      if (!dump) sendEvent("status", `Official export folder not found: ${exportOptions.dumpDir} — downloading everything`);
+    }
+    // Files given up on: [{ convId, title, fileId, filename, type, error, runs, gaveUpAt, conversationFile }]
+    const unavailablePath = join(rootDir, UNAVAILABLE_NAME);
+    const recordUnavailable = (entries) => {
+      let list = [];
+      try { list = JSON.parse(readFileSync(unavailablePath, "utf8")); } catch { /* none yet */ }
+      const known = new Set(list.map((e) => e.fileId));
+      list.push(...entries.filter((e) => !known.has(e.fileId)));
+      writeFileSync(unavailablePath, JSON.stringify(list, null, 2), "utf8");
+    };
 
     // ── Export GPTs ──────────────────────────────────────────────────
     let gptCount = 0;
@@ -1022,19 +1158,44 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
             if (filesList.length) {
               const resDir = join(projDir, "resources");
               mkdirSync(resDir, { recursive: true });
+              // fileId → saved name (null = gave up); files already saved are not downloaded again
+              const resMap = readFileMap(resDir);
+              const saveResMap = () => writeFileSync(join(resDir, FILEMAP_NAME), JSON.stringify(resMap, null, 2), "utf8");
               for (let fi = 0; fi < filesList.length; fi++) {
                 const f = filesList[fi];
                 const rawId    = f.file_id || f.id || "";
                 const fileId   = rawId.startsWith("file") ? rawId : `file-${rawId}`;
                 const fileName = f.name || f.filename || rawId;
+                const pKey     = `proj:${fileId}`;
+                if (fileId in resMap && (resMap[fileId] === null || existsSync(join(resDir, resMap[fileId])))) {
+                  if (createZip && resMap[fileId]) zipPut(`projects/${projSafe}/resources/${resMap[fileId]}`, readFileSync(join(resDir, resMap[fileId])));
+                  continue;
+                }
                 sendEvent("status", `Project ${pi + 1}/${allProjects.length} "${projName}" — downloading file ${fi + 1}/${filesList.length}: ${fileName}`);
                 try {
-                  const { buffer, filename: dlName } = await downloadFile(fileId, token, fileName, null, proj.gizmoId);
+                  const local = dump?.get(fileId, fileName);
+                  if (local) fromDump++;
+                  const { buffer, filename: dlName } = local || await downloadFile(fileId, token, fileName, null, proj.gizmoId);
                   const safe = sanitizeFilename(dlName || fileName);
                   writeFileSync(join(resDir, safe), buffer);
-                  zipFiles.push({ path: `projects/${projSafe}/resources/${safe}`, data: buffer });
-                  log(`PROJECT  "${projName}" resource: ${dlName || fileName}`);
-                } catch (e) { log(`PROJECT  "${projName}" file failed: ${e.message}`); }
+                  zipPut(`projects/${projSafe}/resources/${safe}`, buffer);
+                  resMap[fileId] = safe; saveResMap();
+                  if (pKey in pending) { delete pending[pKey]; savePending(); }
+                  log(`FILEOK   project "${projName}" ${safe} (${kb(buffer.length)}) — ${local ? "copied from official export" : "downloaded"} [${fileId}]`);
+                } catch (e) {
+                  log(`PROJECT  "${projName}" file failed: ${e.message}`);
+                  const runs = isPermanentFileError(e.message) ? PENDING_MAX_RUNS : (pending[pKey]?.runs || 0) + 1;
+                  if (runs >= PENDING_MAX_RUNS) {
+                    recordUnavailable([{ convId: null, title: `Project: ${projName}`, fileId, filename: fileName, type: "project-file",
+                      error: e.message, runs, gaveUpAt: new Date().toISOString(), conversationFile: null }]);
+                    resMap[fileId] = null; saveResMap();
+                    delete pending[pKey];
+                    log(`GAVEUP   project "${projName}" file ${fileName}: ${e.message} — recorded in ${UNAVAILABLE_NAME}`);
+                  } else {
+                    pending[pKey] = { title: `Project: ${projName} — ${fileName}`, runs };
+                  }
+                  savePending();
+                }
               }
             }
           } catch { /* resources may not exist */ }
@@ -1056,6 +1217,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
     let failedFiles       = 0;
     const failedFileDetails = [];
 
+    let listedConversations = []; // for the completeness report
     if (doConvs) {
       // ── Fetch all conversations ────────────────────────────────────
       sendEvent("status", "Fetching conversation list...");
@@ -1074,6 +1236,27 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
         if (offset >= fetchTotal) break;
         await sleep(DELAY);
       }
+
+      // Archived conversations are not in the normal list
+      try {
+        const known = new Set(allConversations.map((c) => c.id));
+        let aOffset = 0, archivedCount = 0;
+        while (true) {
+          const data  = await apiGet(`conversations?offset=${aOffset}&limit=${PAGE_SIZE}&is_archived=true`, token);
+          const items = data.items || [];
+          if (!items.length) break;
+          for (const c of items) {
+            if (known.has(c.id)) continue;
+            known.add(c.id); archivedCount++;
+            allConversations.push({ ...c, projectName: projectConvMap.get(c.id) || null });
+          }
+          aOffset += PAGE_SIZE;
+          if (aOffset >= (data.total || 0)) break;
+          await sleep(DELAY);
+        }
+        log(`ARCHIVED ${archivedCount} archived conversation(s) added`);
+        if (archivedCount) sendEvent("status", `Found ${archivedCount} archived conversation(s).`);
+      } catch (e) { log(`ARCHIVED list failed: ${e.message}`); }
 
       // Add any project conversations not present in the main endpoint
       if (projectConvExtra.length) {
@@ -1095,7 +1278,17 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
         sendEvent("status", `Date filter: ${allConversations.length} conversations in range.`);
       }
 
+      // Conversations with missing files from earlier runs go first
+      const pendingIds = Object.keys(pending).filter((k) => !k.startsWith("proj:"));
+      if (pendingIds.length) {
+        const isPending = (c) => c.id in pending;
+        allConversations = [...allConversations.filter(isPending), ...allConversations.filter((c) => !isPending(c))];
+        log(`PENDING  ${pendingIds.length} conversation(s) with missing files from earlier runs — processing first`);
+        sendEvent("status", `Retrying ${pendingIds.length} conversation(s) with missing files first...`);
+      }
+
       total = allConversations.length;
+      listedConversations = allConversations;
 
       if (total > 0) {
         sendEvent("status", `Found ${total} conversations. Starting download...`);
@@ -1159,8 +1352,21 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
               }
             };
 
-            // Resume: new-format file exists
+            // Resume: new-format file exists (and all its images/attachments are on disk)
+            let needsFiles = false, changed = false;
             if (existsSync(jsonPath)) {
+              try {
+                const saved = JSON.parse(readFileSync(jsonPath, "utf8"));
+                // Conversation got new messages since it was saved: fetch it again
+                changed = timeMs(item.update_time) - timeMs(saved.update_time) > 1000;
+                if (changed) log(`UPDATED  "${title}" — changed since last export, fetching again`);
+                else needsFiles = missingFileRefs(saved, join(convFilesDir, fname)).length > 0;
+              } catch {}
+              if (needsFiles) log(`MISSING  "${title}" — downloading missing files (using saved JSON)`);
+            }
+            if (existsSync(jsonPath) && !needsFiles && !changed) {
+              if (cid in pending) { delete pending[cid]; savePending(); }
+              log(`SKIP     "${title}" — already complete`);
               ensureHtml(JSON.parse(readFileSync(jsonPath, "utf8")), fname);
               skipped++;
               const done = newCount + skipped + failed.length;
@@ -1242,55 +1448,135 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
               }
             }
 
-            const convo   = await apiGet(`conversation/${cid}`, token);
+            // Only files are missing: reuse the saved JSON instead of fetching the conversation again
+            const convo   = needsFiles
+              ? JSON.parse(readFileSync(jsonPath, "utf8"))
+              : await apiGet(`conversation/${cid}`, token);
             const jsonStr = JSON.stringify(convo, null, 2);
 
             // Download attached files
             const fileRefs  = extractFileReferences(convo);
+            const convFilesDirFull = join(convFilesDir, fname);
+            // Reuse files from an earlier run, so a resume only downloads what's missing
             const fileMap   = {};
             const usedNames = new Set();
+            for (const [id, p] of Object.entries(readFileMap(convFilesDirFull))) {
+              if (p === null) fileMap[id] = null; // gave up earlier
+              else if (existsSync(join(convFilesDirFull, basename(p)))) { fileMap[id] = p; usedNames.add(basename(p)); }
+            }
+            const stillMissing = () => fileRefs.filter((r) => r.type !== "citation" && !(r.fileId in fileMap));
 
-            if (fileRefs.length) {
-              const convFilesDirFull = join(convFilesDir, fname);
+            // Download files not on disk yet; returns how many were fetched now
+            const lastError = {}; // fileId → last download error, for the unavailable record
+            const fileStats = { fromExport: 0, downloaded: 0 };
+            const projectGizmoId = projectName ? allProjects.find((pr) => pr.name === projectName)?.gizmoId : null;
+            const downloadMissing = async (isRetry) => {
+              let got = 0;
               mkdirSync(convFilesDirFull, { recursive: true });
               for (const ref of fileRefs) {
-                totalFiles++;
+                if (ref.fileId in fileMap) continue;
+                if (!isRetry) totalFiles++;
                 try {
-                  const { filename: dlName, buffer } = await downloadFile(ref.fileId, token, ref.filename);
+                  const local = dump?.get(ref.fileId, ref.filename);
+                  if (local) fromDump++;
+                  let got1 = local;
+                  if (!got1) {
+                    try { got1 = await downloadFile(ref.fileId, token, ref.filename); }
+                    catch (e) {
+                      // Files in project chats are sometimes only reachable through the project
+                      if (!(projectGizmoId && /^HTTP 403\b/.test(e.message))) throw e;
+                      got1 = await downloadFile(ref.fileId, token, ref.filename, null, projectGizmoId);
+                    }
+                  }
+                  const { filename: dlName, buffer } = got1;
                   const actualName = deduplicateFilename(dlName || ref.filename, usedNames);
+                  fileStats[local ? "fromExport" : "downloaded"]++;
+                  log(`FILEOK   "${title}" ${actualName} (${ref.type}, ${kb(buffer.length)}) — ${local ? "copied from official export" : "downloaded"} [${ref.fileId}]`);
                   writeFileSync(join(convFilesDirFull, actualName), buffer);
-                  zipFiles.push({ path: `${zipPrefix}files/${fname}/${actualName}`, data: buffer });
+                  zipPut(`${zipPrefix}files/${fname}/${actualName}`, buffer);
                   fileMap[ref.fileId] = `../files/${fname}/${actualName}`;
-                  await sleep(DELAY);
+                  got++;
+                  if (isRetry) { failedFiles--; log(`RETRYOK  "${title}" ${ref.filename} (${ref.fileId})`); }
+                  if (!local) await sleep(DELAY); // only pause after real API calls
                 } catch (e) {
-                  failedFiles++;
-                  failedFileDetails.push(`${ref.filename} (${ref.fileId}): ${e.message}`);
+                  lastError[ref.fileId] = e.message;
+                  if (isPermanentFileError(e.message)) {
+                    // Gone on ChatGPT (e.g. expired code-interpreter output): record once, never retry
+                    if (isRetry) failedFiles--;
+                    unavailableNow++;
+                    recordUnavailable([{ convId: cid, title, fileId: ref.fileId, filename: ref.filename, type: ref.type,
+                      error: e.message, runs: 1, gaveUpAt: new Date().toISOString(),
+                      conversationFile: jsonPath.slice(rootDir.length + 1) }]);
+                    fileMap[ref.fileId] = null;
+                    log(`GONE     "${title}" ${ref.filename} (${ref.fileId}): ${e.message} — recorded in ${UNAVAILABLE_NAME}`);
+                    continue;
+                  }
+                  if (!isRetry) {
+                    failedFiles++;
+                    log(`FILEFAIL "${title}" ${ref.filename} (${ref.fileId}): ${e.message}`);
+                  } else {
+                    failedFileDetails.push(`"${title}": ${ref.filename} (${ref.fileId}): ${e.message}`);
+                    log(`RETRYFAIL "${title}" ${ref.filename} (${ref.fileId}): ${e.message}`);
+                  }
                 }
               }
+              writeFileSync(join(convFilesDirFull, FILEMAP_NAME), JSON.stringify(fileMap, null, 2), "utf8");
+              return got;
+            };
+
+            // Write Markdown + HTML (again after a successful retry, so new images show up)
+            const writeOutputs = () => {
+              if (fmts.markdown) {
+                const mdStr = conversationToMarkdown(convo, fileMap);
+                mkdirSync(convMdDir, { recursive: true });
+                writeFileSync(join(convMdDir, `${fname}.md`), mdStr, "utf8");
+                zipPut(`${zipPrefix}markdown/${fname}.md`, mdStr);
+              }
+              if (fmts.html) {
+                try {
+                  const groupKey = baseDirParts.length ? baseDirParts.join("/") : "__root__";
+                  mkdirSync(convHtmlDir, { recursive: true });
+                  const htmlStr = conversationToHtml(convo, fileMap, convosByGroup[groupKey] || [], fname);
+                  writeFileSync(join(convHtmlDir, `${fname}.html`), htmlStr, "utf8");
+                  zipPut(`${zipPrefix}html/${fname}.html`, htmlStr);
+                } catch { /* non-fatal */ }
+              }
+            };
+
+            if (fileRefs.some((r) => !(r.fileId in fileMap))) await downloadMissing(false);
+            if (stillMissing().length) {
+              // One more try at the end of this run; stays on disk until it succeeds
+              pending[cid] = { title, runs: pending[cid]?.runs || 0 };
+              savePending();
+              const giveUp = (runs) => {
+                const now = new Date().toISOString();
+                recordUnavailable(stillMissing().map((r) => ({
+                  convId: cid, title, fileId: r.fileId, filename: r.filename, type: r.type,
+                  error: lastError[r.fileId] || "unknown", runs, gaveUpAt: now,
+                  conversationFile: jsonPath.slice(rootDir.length + 1),
+                })));
+                for (const r of stillMissing()) fileMap[r.fileId] = null;
+                writeFileSync(join(convFilesDirFull, FILEMAP_NAME), JSON.stringify(fileMap, null, 2), "utf8");
+              };
+              retryQueue.push({ cid, title, downloadMissing, writeOutputs, stillMissing, giveUp });
+            } else if (cid in pending) {
+              delete pending[cid];
+              savePending();
+              log(`RESOLVED "${title}" — all files downloaded`);
             }
 
             // Write JSON (always — resume key + raw data)
             mkdirSync(convJsonDir, { recursive: true });
             writeFileSync(jsonPath, jsonStr, "utf8");
-            if (fmts.json) zipFiles.push({ path: `${zipPrefix}json/${fname}.json`, data: jsonStr });
+            if (fmts.json) zipPut(`${zipPrefix}json/${fname}.json`, jsonStr);
 
-            // Write Markdown
-            if (fmts.markdown) {
-              const mdStr = conversationToMarkdown(convo, fileMap);
-              mkdirSync(convMdDir, { recursive: true });
-              writeFileSync(join(convMdDir, `${fname}.md`), mdStr, "utf8");
-              zipFiles.push({ path: `${zipPrefix}markdown/${fname}.md`, data: mdStr });
-            }
-
-            // Write HTML
-            if (fmts.html) {
-              try {
-                const groupKey = baseDirParts.length ? baseDirParts.join("/") : "__root__";
-                mkdirSync(convHtmlDir, { recursive: true });
-                const htmlStr = conversationToHtml(convo, fileMap, convosByGroup[groupKey] || [], fname);
-                writeFileSync(join(convHtmlDir, `${fname}.html`), htmlStr, "utf8");
-                zipFiles.push({ path: `${zipPrefix}html/${fname}.html`, data: htmlStr });
-              } catch { /* non-fatal */ }
+            writeOutputs();
+            {
+              const missing = stillMissing().length;
+              const why = changed ? "updated on ChatGPT" : needsFiles ? "files were missing" : "new";
+              log(`SAVED    "${title}" (${why}) → ${jsonPath.slice(rootDir.length + 1)} — ` +
+                `${fileRefs.filter((r) => r.type !== "citation").length} file(s): ${fileStats.fromExport} from export, ` +
+                `${fileStats.downloaded} downloaded, ${missing} missing${projectName ? ` · project "${projectName}"` : ""}`);
             }
 
             newCount++;
@@ -1317,11 +1603,80 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
       } // end if (total > 0)
     } // end if (doConvs)
 
+    // ── Retry failed file downloads (rate limits have usually eased by now) ──
+    if (retryQueue.length) {
+      log(`RETRY    ${retryQueue.length} conversation(s) with failed files`);
+      for (let k = 0; k < retryQueue.length; k++) {
+        const item = retryQueue[k];
+        sendEvent("status", `Retrying failed files ${k + 1}/${retryQueue.length}: ${item.title}`);
+        try {
+          if (await item.downloadMissing(true)) item.writeOutputs();
+        } catch (e) { log(`RETRYFAIL "${item.title}": ${e.message}`); }
+        if (!item.stillMissing().length) {
+          delete pending[item.cid];
+        } else {
+          const runs = (pending[item.cid]?.runs || 0) + 1;
+          if (runs >= PENDING_MAX_RUNS) {
+            item.giveUp(runs);
+            delete pending[item.cid];
+            log(`GAVEUP   "${item.title}" — ${runs} runs without success, file(s) marked unavailable`);
+          } else {
+            pending[item.cid] = { title: item.title, runs };
+          }
+        }
+        savePending();
+      }
+    }
+
     // ── Build ZIP (optional) ─────────────────────────────────────────
     if (createZip) {
       sendEvent("status", "Creating ZIP archive...");
       const zipBuf = buildZip(zipFiles);
       writeFileSync(zipPath, zipBuf);
+    }
+
+    // ── Completeness report: is every conversation and file accounted for? ──
+    if (doConvs) {
+      try {
+        // Same location rules as the conversation loop above
+        const jsonPathOf = (item) => {
+          const d     = safeDate(item.create_time);
+          const fname = `${d ? d + "_" : ""}${sanitizeFilename(item.title || "Untitled")}_${item.id.slice(0, 8)}`;
+          const base  = item.projectName ? join(rootDir, "projects", sanitizeFilename(item.projectName)) : rootDir;
+          return join(base, "json", `${fname}.json`);
+        };
+        const missingJson = listedConversations
+          .filter((c) => !existsSync(jsonPathOf(c)))
+          .map((c) => ({ id: c.id, title: c.title || "Untitled" }));
+        let unavailable = [];
+        try { unavailable = JSON.parse(readFileSync(unavailablePath, "utf8")); } catch {}
+        const pendingKeys = Object.keys(pending);
+        const listedIds   = new Set(listedConversations.map((c) => c.id));
+        const inDumpOnly  = dump
+          ? [...dump.conversations()].filter(([id]) => !listedIds.has(id)).map(([id, title]) => ({ id, title }))
+          : null;
+        const report = {
+          generatedAt: new Date().toISOString(),
+          // Chats only in the official export are deleted on ChatGPT: listed for information, not exported
+          complete: !missingJson.length && !pendingKeys.length,
+          conversationsListed: listedConversations.length,
+          conversationsSaved: listedConversations.length - missingJson.length,
+          conversationsMissing: missingJson,
+          conversationsWithMissingFiles: pendingKeys.filter((k) => !k.startsWith("proj:")).map((k) => ({ id: k, ...pending[k] })),
+          projectFilesMissing: pendingKeys.filter((k) => k.startsWith("proj:")).map((k) => ({ fileId: k.slice(5), ...pending[k] })),
+          filesUnavailable: unavailable.length,
+          filesCopiedFromDumpThisRun: fromDump,
+          deletedChatsInOfficialExport: inDumpOnly,
+        };
+        writeFileSync(join(rootDir, "_report.json"), JSON.stringify(report, null, 2), "utf8");
+        const summary = `Report: ${report.conversationsSaved}/${report.conversationsListed} conversations saved · ` +
+          `${report.conversationsWithMissingFiles.length + report.projectFilesMissing.length} with missing files (retried next run) · ` +
+          `${report.filesUnavailable} files unavailable` +
+          (inDumpOnly?.length ? ` · ${inDumpOnly.length} deleted chats ignored` : "") +
+          (report.complete ? " — COMPLETE" : " — see _report.json");
+        log(`REPORT   ${summary}`);
+        sendEvent("status", summary);
+      } catch (e) { log(`REPORT   failed: ${e.message}`); }
     }
 
     // ── Generate root index.html (always — acts as re-index on resume) ─
