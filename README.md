@@ -109,6 +109,7 @@ Click **Export options** to expand:
 | Conversations / Projects / GPTs | Toggle which categories to export |
 | JSON / Markdown / HTML | Toggle output formats |
 | From / Until | Date range filter (leave empty = export all) |
+| Pause between requests | 0.1 s (default) up to about 1 min, varied randomly; for large accounts that keep hitting rate limits, use a long pause with 1 parallel download |
 | Keep computer awake | Prevent sleep during long exports |
 | Create ZIP archive | Bundle output into a `.zip` file |
 
