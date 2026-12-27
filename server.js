@@ -100,19 +100,23 @@ const PAGE_SIZE  = 100;
 // ── Settings file (<output>/_config.json), re-read while the export runs ──
 const CONFIG_NAME = "_config.json";
 const CONFIG_DEFAULTS = {
-  pauseBetweenRequestsSeconds: 3,  // wait after every request to ChatGPT
+  pauseBetweenRequestsSeconds: 3,  // wait after every request to ChatGPT ...
+  pauseRandomExtraSeconds: 5,      // ... plus a random 0..N extra, so there is no fixed rhythm
   restAfterRateLimits: 3,          // this many rate limits ... (0 = never rest)
   restWindowMinutes: 5,            // ... within this many minutes ...
-  restMinutes: 30,                 // ... stop all requests for this long
+  restMinutes: 30,                 // ... stop all requests for this long ...
+  restRandomExtraMinutes: 10,      // ... plus a random 0..N extra minutes
   maxRetriesPerRequest: 8,         // rate-limit retries before a request gives up
   giveUpFileAfterRuns: 5,          // runs a failing file is retried before it is marked unavailable
 };
 const CONFIG_HELP = {
   _help: "Changes are picked up within a few seconds while the export runs; no restart needed.",
-  pauseBetweenRequestsSeconds: "Wait after every request to ChatGPT. Higher = gentler, slower.",
+  pauseBetweenRequestsSeconds: "Minimum wait after every request to ChatGPT. Higher = gentler, slower.",
+  pauseRandomExtraSeconds: "Random extra wait (0 to this many seconds) added to every pause, so requests have no fixed rhythm.",
   restAfterRateLimits: "After this many rate limits within restWindowMinutes, rest. 0 = never rest.",
   restWindowMinutes: "Time window for counting rate limits.",
-  restMinutes: "How long to stop all requests. Changing it also shortens or extends a rest in progress.",
+  restMinutes: "Minimum length of a rest. Changing it also shortens or extends a rest in progress.",
+  restRandomExtraMinutes: "Random extra minutes (0 to this many) added to each rest.",
   maxRetriesPerRequest: "How often one request is retried after a rate limit before it gives up.",
   giveUpFileAfterRuns: "Runs a failing file is retried before it is recorded as unavailable.",
 };
@@ -141,7 +145,11 @@ function cfg() {
   }
   return config;
 }
-const delayMs = () => cfg().pauseBetweenRequestsSeconds * 1000;
+// Pause after a request: the minimum plus a random extra, different every time
+const delayMs = () => {
+  const c = cfg();
+  return Math.round((c.pauseBetweenRequestsSeconds + Math.random() * c.pauseRandomExtraSeconds) * 1000);
+};
 
 function initConfig(rootDir) {
   configPath = join(rootDir, CONFIG_NAME);
@@ -212,7 +220,8 @@ async function retryOn429(fn) {
     rateLimitHits = rateLimitHits.filter((t) => now - t < c.restWindowMinutes * 60000);
     rateLimitHits.push(now);
     const longRest = c.restAfterRateLimits > 0 && rateLimitHits.length >= c.restAfterRateLimits;
-    if (longRest) { waitMs = c.restMinutes * 60000; rateLimitHits = []; attempt--; } // a rest doesn't use up a retry
+    const restExtraMin = Math.random() * c.restRandomExtraMinutes; // random part of this rest
+    if (longRest) { waitMs = (c.restMinutes + restExtraMin) * 60000; rateLimitHits = []; attempt--; } // a rest doesn't use up a retry
     // Set global cooldown so other workers also pause
     cooldownUntil = Math.max(cooldownUntil, now + waitMs);
     dbg(`429 rate limited — global cooldown ${Math.round(waitMs / 1000)}s (retry ${attempt + 1}/${cfg().maxRetriesPerRequest})`);
@@ -220,11 +229,12 @@ async function retryOn429(fn) {
     if (longRest) {
       // Sleep in steps so a changed restMinutes in the settings file takes effect during the rest
       let restMin = cfg().restMinutes;
-      while (Date.now() < now + restMin * 60000) {
-        await sleep(Math.min(5000, now + restMin * 60000 - Date.now()));
+      const endOf = () => now + (restMin + Math.min(restExtraMin, cfg().restRandomExtraMinutes)) * 60000;
+      while (Date.now() < endOf()) {
+        await sleep(Math.max(0, Math.min(5000, endOf() - Date.now())));
         if (cfg().restMinutes !== restMin) {
           restMin = cfg().restMinutes;
-          cooldownUntil = now + restMin * 60000;
+          cooldownUntil = endOf();
           if (onCooldown) try { onCooldown(Math.max(0, cooldownUntil - Date.now()), attempt + 1, true); } catch { /* ignore */ }
         }
       }
@@ -1142,7 +1152,8 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
     onConfigChange = (m) => { log(`CONFIG   ${m}`); try { sendEvent("status", m.charAt(0).toUpperCase() + m.slice(1)); } catch {} };
     {
       const c = initConfig(rootDir);
-      const line = `pause ${c.pauseBetweenRequestsSeconds}s · rest ${c.restMinutes} min after ${c.restAfterRateLimits} rate limits in ${c.restWindowMinutes} min · ` +
+      const line = `pause ${c.pauseBetweenRequestsSeconds}–${c.pauseBetweenRequestsSeconds + c.pauseRandomExtraSeconds}s · ` +
+        `rest ${c.restMinutes}–${c.restMinutes + c.restRandomExtraMinutes} min after ${c.restAfterRateLimits} rate limits in ${c.restWindowMinutes} min · ` +
         `${c.maxRetriesPerRequest} retries · give up files after ${c.giveUpFileAfterRuns} runs`;
       log(`CONFIG   ${join(rootDir, CONFIG_NAME)}: ${line}`);
       sendEvent("status", `Settings (${CONFIG_NAME} in the output folder, changes apply while running): ${line}`);
