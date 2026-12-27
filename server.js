@@ -12,7 +12,7 @@
  */
 
 import { createServer }                       from "node:http";
-import { writeFileSync, mkdirSync, existsSync, readFileSync, appendFileSync, unlinkSync, readdirSync, openSync, readSync, closeSync } from "node:fs";
+import { writeFileSync, mkdirSync, existsSync, readFileSync, appendFileSync, unlinkSync, readdirSync, openSync, readSync, closeSync, statSync } from "node:fs";
 import { join, dirname, basename }             from "node:path";
 import { homedir }                            from "node:os";
 import { randomUUID }                         from "node:crypto";
@@ -97,7 +97,61 @@ async function debugFetch(url, options = {}) {
 const API_BASE      = "https://chatgpt.com/backend-api";
 const API_BASE_PUB  = "https://chatgpt.com/public-api";
 const PAGE_SIZE  = 100;
-const DELAY      = 3000;  // ms between requests per slot: slow and steady, closer to a person clicking
+// ── Settings file (<output>/_config.json), re-read while the export runs ──
+const CONFIG_NAME = "_config.json";
+const CONFIG_DEFAULTS = {
+  pauseBetweenRequestsSeconds: 3,  // wait after every request to ChatGPT
+  restAfterRateLimits: 3,          // this many rate limits ... (0 = never rest)
+  restWindowMinutes: 5,            // ... within this many minutes ...
+  restMinutes: 30,                 // ... stop all requests for this long
+  maxRetriesPerRequest: 8,         // rate-limit retries before a request gives up
+  giveUpFileAfterRuns: 5,          // runs a failing file is retried before it is marked unavailable
+};
+const CONFIG_HELP = {
+  _help: "Changes are picked up within a few seconds while the export runs; no restart needed.",
+  pauseBetweenRequestsSeconds: "Wait after every request to ChatGPT. Higher = gentler, slower.",
+  restAfterRateLimits: "After this many rate limits within restWindowMinutes, rest. 0 = never rest.",
+  restWindowMinutes: "Time window for counting rate limits.",
+  restMinutes: "How long to stop all requests. Changing it also shortens or extends a rest in progress.",
+  maxRetriesPerRequest: "How often one request is retried after a rate limit before it gives up.",
+  giveUpFileAfterRuns: "Runs a failing file is retried before it is recorded as unavailable.",
+};
+let configPath = null, config = { ...CONFIG_DEFAULTS }, configMtime = 0, configCheckedAt = 0;
+let onConfigChange = null; // (message) => void
+
+// Current settings; re-reads the file if it changed (checked at most every 3 s)
+function cfg() {
+  if (!configPath || Date.now() - configCheckedAt < 3000) return config;
+  configCheckedAt = Date.now();
+  try {
+    const mtime = statSync(configPath).mtimeMs;
+    if (mtime === configMtime) return config;
+    configMtime = mtime;
+    const raw  = JSON.parse(readFileSync(configPath, "utf8"));
+    const next = { ...CONFIG_DEFAULTS };
+    for (const k of Object.keys(CONFIG_DEFAULTS)) {
+      const v = Number(raw[k]);
+      if (raw[k] !== undefined && Number.isFinite(v) && v >= 0) next[k] = v;
+    }
+    const changes = Object.keys(next).filter((k) => next[k] !== config[k]).map((k) => `${k} ${config[k]} → ${next[k]}`);
+    config = next;
+    if (changes.length && onConfigChange) onConfigChange(`settings changed: ${changes.join(", ")}`);
+  } catch (e) {
+    if (onConfigChange) onConfigChange(`settings file not usable (${e.message}) — keeping current settings`);
+  }
+  return config;
+}
+const delayMs = () => cfg().pauseBetweenRequestsSeconds * 1000;
+
+function initConfig(rootDir) {
+  configPath = join(rootDir, CONFIG_NAME);
+  if (!existsSync(configPath)) {
+    writeFileSync(configPath, JSON.stringify({ ...CONFIG_DEFAULTS, ...Object.fromEntries(
+      Object.entries(CONFIG_HELP).map(([k, v]) => [k === "_help" ? k : `_${k}`, v])) }, null, 2), "utf8");
+  }
+  configMtime = 0; configCheckedAt = 0;
+  return cfg();
+}
 const HOST       = "127.0.0.1";
 const PORT       = 8523;
 const DEVICE_ID  = randomUUID();
@@ -123,7 +177,6 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ── API helpers ──────────────────────────────────────────────────────
 
-const MAX_RETRIES   = 8;
 const BACKOFF_BASE  = 5000; // 5s, 10s, 20s, 40s, 80s, 160s, 300s (capped)
 const BACKOFF_CAP   = 300000; // 5 minutes max
 
@@ -135,22 +188,19 @@ let onCooldown    = null; // optional callback: (waitMs, attempt, longRest) => v
 // ChatGPT allows a burst of requests, then throttles to ~1/min. Retrying every minute seems to
 // keep it throttled; resting without any requests lets the budget refill. So after several
 // rate limits in a short time, stop all requests for a long rest.
-const LONG_REST_HITS   = 3;               // this many rate limits ...
-const LONG_REST_WINDOW = 5 * 60 * 1000;   // ... within this window ...
-const LONG_REST_MS     = 30 * 60 * 1000;  // ... trigger a rest of this length
 let rateLimitHits = [];
 
 async function waitForCooldown() {
-  const now = Date.now();
-  if (cooldownUntil > now) await sleep(cooldownUntil - now);
+  // In steps, so a rest shortened via the settings file ends for every worker
+  while (cooldownUntil > Date.now()) await sleep(Math.min(5000, cooldownUntil - Date.now()));
 }
 
 async function retryOn429(fn) {
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+  for (let attempt = 0; attempt <= cfg().maxRetriesPerRequest; attempt++) {
     await waitForCooldown(); // respect any active global cooldown
     const resp = await fn();
     if (resp.status !== 429) return resp;
-    if (attempt === MAX_RETRIES) return resp; // give up after all retries
+    if (attempt >= cfg().maxRetriesPerRequest) return resp; // give up after all retries
     const retryAfter = resp.headers.get("retry-after");
     let waitMs = Math.min(
       retryAfter ? parseInt(retryAfter, 10) * 1000 : BACKOFF_BASE * Math.pow(2, attempt),
@@ -158,15 +208,29 @@ async function retryOn429(fn) {
     );
     const now = Date.now();
     if (now < cooldownUntil) { await waitForCooldown(); continue; } // another worker already started a rest
-    rateLimitHits = rateLimitHits.filter((t) => now - t < LONG_REST_WINDOW);
+    const c = cfg();
+    rateLimitHits = rateLimitHits.filter((t) => now - t < c.restWindowMinutes * 60000);
     rateLimitHits.push(now);
-    const longRest = rateLimitHits.length >= LONG_REST_HITS;
-    if (longRest) { waitMs = LONG_REST_MS; rateLimitHits = []; attempt--; } // a rest doesn't use up a retry
+    const longRest = c.restAfterRateLimits > 0 && rateLimitHits.length >= c.restAfterRateLimits;
+    if (longRest) { waitMs = c.restMinutes * 60000; rateLimitHits = []; attempt--; } // a rest doesn't use up a retry
     // Set global cooldown so other workers also pause
     cooldownUntil = Math.max(cooldownUntil, now + waitMs);
-    dbg(`429 rate limited — global cooldown ${Math.round(waitMs / 1000)}s (retry ${attempt + 1}/${MAX_RETRIES})`);
+    dbg(`429 rate limited — global cooldown ${Math.round(waitMs / 1000)}s (retry ${attempt + 1}/${cfg().maxRetriesPerRequest})`);
     if (onCooldown) try { onCooldown(waitMs, attempt + 1, longRest); } catch { /* ignore */ }
-    await sleep(waitMs);
+    if (longRest) {
+      // Sleep in steps so a changed restMinutes in the settings file takes effect during the rest
+      let restMin = cfg().restMinutes;
+      while (Date.now() < now + restMin * 60000) {
+        await sleep(Math.min(5000, now + restMin * 60000 - Date.now()));
+        if (cfg().restMinutes !== restMin) {
+          restMin = cfg().restMinutes;
+          cooldownUntil = now + restMin * 60000;
+          if (onCooldown) try { onCooldown(Math.max(0, cooldownUntil - Date.now()), attempt + 1, true); } catch { /* ignore */ }
+        }
+      }
+    } else {
+      await sleep(waitMs);
+    }
   }
 }
 
@@ -435,7 +499,7 @@ function isPermanentFileError(msg) {
 
 // Conversations with missing files, kept on disk across runs and processed first on restart
 const PENDING_NAME     = "_pending-files.json";
-const PENDING_MAX_RUNS = 5; // give up on a file after this many runs without success
+// give up on a file after cfg().giveUpFileAfterRuns runs without success (settings file)
 const UNAVAILABLE_NAME = "_unavailable-files.json"; // permanent record of files given up on
 const LISTS_NAME       = "_lists.json";              // GPT/project/conversation lists, reused on restart
 const LISTS_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;    // after this, ask ChatGPT for fresh lists
@@ -1075,6 +1139,14 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
     const kb = (n) => n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
 
     log(`Export started — output: ${rootDir} — concurrency: ${CONCURRENCY}`);
+    onConfigChange = (m) => { log(`CONFIG   ${m}`); try { sendEvent("status", m.charAt(0).toUpperCase() + m.slice(1)); } catch {} };
+    {
+      const c = initConfig(rootDir);
+      const line = `pause ${c.pauseBetweenRequestsSeconds}s · rest ${c.restMinutes} min after ${c.restAfterRateLimits} rate limits in ${c.restWindowMinutes} min · ` +
+        `${c.maxRetriesPerRequest} retries · give up files after ${c.giveUpFileAfterRuns} runs`;
+      log(`CONFIG   ${join(rootDir, CONFIG_NAME)}: ${line}`);
+      sendEvent("status", `Settings (${CONFIG_NAME} in the output folder, changes apply while running): ${line}`);
+    }
 
     const _send = sendEvent;
     sendEvent = (type, data) => {
@@ -1098,7 +1170,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
       const until = new Date(Date.now() + waitMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       const msg  = longRest
         ? `Rate limit reached — resting ${Math.round(waitMs / 60000)} min until ${until} so ChatGPT's limit can reset`
-        : `Rate limited by ChatGPT — pausing ${secs}s (retry ${attempt}/${MAX_RETRIES})`;
+        : `Rate limited by ChatGPT — pausing ${secs}s (retry ${attempt}/${cfg().maxRetriesPerRequest})`;
       log(`RATE     ${msg}`);
       try { _send("status", msg); } catch { /* ignore */ }
     };
@@ -1187,12 +1259,12 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
           if (pKey in pending) { delete pending[pKey]; savePending(); }
           log(`FILEOK   ${kind.toLowerCase()} "${name}" ${safe} (${kb(buffer.length)}) — ${local ? "copied from official export" : "downloaded"} [${fileId}]`);
           result.push({ name: fileName, saved: safe });
-          if (!local) await sleep(DELAY);
+          if (!local) await sleep(delayMs());
         } catch (e) {
           if (abortReason) throw e;
           log(`FILEFAIL ${kind.toLowerCase()} "${name}" ${fileName} (${fileId}): ${e.message}`);
-          const runs = isPermanentFileError(e.message) ? PENDING_MAX_RUNS : (pending[pKey]?.runs || 0) + 1;
-          if (runs >= PENDING_MAX_RUNS) {
+          const runs = isPermanentFileError(e.message) ? cfg().giveUpFileAfterRuns : (pending[pKey]?.runs || 0) + 1;
+          if (runs >= cfg().giveUpFileAfterRuns) {
             recordUnavailable([{ convId: null, title: `${kind}: ${name}`, fileId, filename: fileName, type: `${kind.toLowerCase()}-file`,
               error: e.message, runs, gaveUpAt: new Date().toISOString(), conversationFile: null }]);
             resMap[fileId] = null; saveResMap();
@@ -1257,7 +1329,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
             const fname  = `${safe}_${id.slice(0, 8)}`;
             // Full details incl. knowledge files (the list only has a summary)
             let detail = null;
-            try { detail = await apiGet(`gizmos/${id}`, token); await sleep(DELAY); }
+            try { detail = await apiGet(`gizmos/${id}`, token); await sleep(delayMs()); }
             catch (e) { log(`GPT      "${name}" details failed: ${e.message}`); }
             const full  = detail?.gizmo ? { ...gizmo, ...detail.gizmo } : gizmo;
             const files = detail?.files || item.resource?.files || item.files || gizmo.files || [];
@@ -1271,7 +1343,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
           }
           cursor = data.list?.cursor || data.cursor || data.next_cursor || null;
           if (!cursor) break;
-          await sleep(DELAY);
+          await sleep(delayMs());
         }
         sendEvent("status", `Exported ${gptCount} GPT(s).`);
         log(`GPT export done — ${gptCount} GPT(s)`);
@@ -1313,7 +1385,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
           }
           cursor = data.list?.cursor || data.cursor || null;
           if (!cursor) break;
-          await sleep(DELAY);
+          await sleep(delayMs());
         }
       } catch (e) {
         log(`Projects fetch skipped: ${e.message}`);
@@ -1349,7 +1421,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
             }
             cur = data.cursor || data.next_cursor || null;
             if (!cur) break;
-            await sleep(DELAY);
+            await sleep(delayMs());
           } catch { break; }
         }
       }
@@ -1421,7 +1493,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
         sendEvent("status", `Fetching conversation list... ${allConversations.length}/${fetchTotal}`);
         offset += PAGE_SIZE;
         if (offset >= fetchTotal) break;
-        await sleep(DELAY);
+        await sleep(delayMs());
       }
 
       // Archived conversations are not in the normal list
@@ -1439,7 +1511,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
           }
           aOffset += PAGE_SIZE;
           if (aOffset >= (data.total || 0)) break;
-          await sleep(DELAY);
+          await sleep(delayMs());
         }
         log(`ARCHIVED ${archivedCount} archived conversation(s) added`);
         if (archivedCount) sendEvent("status", `Found ${archivedCount} archived conversation(s).`);
@@ -1691,7 +1763,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
                   writeFileSync(join(convFilesDirFull, FILEMAP_NAME), JSON.stringify(fileMap, null, 2), "utf8");
                   got++;
                   if (isRetry) { failedFiles--; log(`RETRYOK  "${title}" ${ref.filename} (${ref.fileId})`); }
-                  if (!local) await sleep(DELAY); // only pause after real API calls
+                  if (!local) await sleep(delayMs()); // only pause after real API calls
                 } catch (e) {
                   if (abortReason) throw e;
                   lastError[ref.fileId] = e.message;
@@ -1783,7 +1855,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
               stats: `${newCount} new · ${skipped} resumed · ${failed.length} failed · ${rate}/min`,
             }));
 
-            await sleep(DELAY); // rate-limit only after an actual API call
+            await sleep(delayMs()); // rate-limit only after an actual API call
 
           } catch (e) {
             if (abortReason) return; // not this conversation's fault; it stays as it was
@@ -1812,7 +1884,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
           delete pending[item.cid];
         } else {
           const runs = (pending[item.cid]?.runs || 0) + 1;
-          if (runs >= PENDING_MAX_RUNS) {
+          if (runs >= cfg().giveUpFileAfterRuns) {
             item.giveUp(runs);
             delete pending[item.cid];
             log(`GAVEUP   "${item.title}" — ${runs} runs without success, file(s) marked unavailable`);
@@ -1940,6 +2012,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
   } finally {
     if (caffeinate) { try { caffeinate.kill(); } catch { /* ignore */ } global._caffeinate = null; }
     onCooldown = null;     // reset cooldown hook for next run
+    onConfigChange = null;
     onAbort = null;
     rateLimitHits = [];
     cooldownUntil = 0;
