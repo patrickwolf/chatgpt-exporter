@@ -263,6 +263,8 @@
           <label class="opt-check"><input type="checkbox" id="opt-projects" checked> Projects</label>
           <label class="opt-check"><input type="checkbox" id="opt-gpts" checked> GPTs</label>
         </div>
+        <label class="opt-check" style="margin-top:10px"><input type="checkbox" id="opt-refresh"> Re-check ChatGPT for new and changed chats</label>
+        <div class="options-hint">Off: a restart continues from the saved lists without asking ChatGPT again. Lists are re-checked automatically after a complete run.</div>
       </div>
       <div class="options-group">
         <div class="options-group-label">File formats</div>
@@ -471,6 +473,7 @@
       dateFrom: document.getElementById('opt-date-from').value,
       dateTo:   document.getElementById('opt-date-to').value,
       dumpDir:  document.getElementById('dump-dir').value.trim(),
+      refreshLists: document.getElementById('opt-refresh').checked,
     };
 
     if (!raw) return alert('Please paste the session JSON first.');

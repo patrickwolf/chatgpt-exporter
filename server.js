@@ -416,6 +416,8 @@ function isPermanentFileError(msg) {
 const PENDING_NAME     = "_pending-files.json";
 const PENDING_MAX_RUNS = 5; // give up on a file after this many runs without success
 const UNAVAILABLE_NAME = "_unavailable-files.json"; // permanent record of files given up on
+const LISTS_NAME       = "_lists.json";              // GPT/project/conversation lists, reused on restart
+const LISTS_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;    // after this, ask ChatGPT for fresh lists
 
 // ── Markdown converter ───────────────────────────────────────────────
 
@@ -1062,9 +1064,33 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
       writeFileSync(unavailablePath, JSON.stringify(list, null, 2), "utf8");
     };
 
+    // ── Saved lists: a restart reuses them instead of asking ChatGPT again ──
+    // Kept until a run finishes completely; the next run after that re-checks ChatGPT
+    // for new and changed chats. "Re-check ChatGPT" in the page forces a refresh.
+    const listsPath = join(rootDir, LISTS_NAME);
+    let lists = null;
+    try { lists = JSON.parse(readFileSync(listsPath, "utf8")); } catch { /* none yet */ }
+    if (lists && (exportOptions?.refreshLists || Date.now() - timeMs(lists.savedAt) > LISTS_MAX_AGE_MS)) {
+      log(`LISTS    ${exportOptions?.refreshLists ? "refresh requested" : "saved lists are too old"} — asking ChatGPT again`);
+      lists = null;
+    }
+    const reuse = !!lists;
+    if (!lists) lists = { savedAt: new Date().toISOString() };
+    const saveLists = (patch) => {
+      Object.assign(lists, patch);
+      writeFileSync(listsPath, JSON.stringify(lists), "utf8");
+    };
+    if (reuse) {
+      log(`LISTS    reusing lists saved ${lists.savedAt} — no list requests to ChatGPT`);
+      sendEvent("status", `Resuming with lists saved ${new Date(lists.savedAt).toLocaleString()} — nothing is fetched twice`);
+    }
+
     // ── Export GPTs ──────────────────────────────────────────────────
     let gptCount = 0;
-    if (doGpts) {
+    if (doGpts && reuse && lists.gptsDone) {
+      gptCount = lists.gptCount || 0;
+      log(`GPT      already exported in this round (${gptCount}) — skipped`);
+    } else if (doGpts) {
       try {
         sendEvent("status", "Fetching your GPTs...");
         const gptsDir = join(rootDir, "gpts");
@@ -1100,6 +1126,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
         }
         sendEvent("status", `Exported ${gptCount} GPT(s).`);
         log(`GPT export done — ${gptCount} GPT(s)`);
+        saveLists({ gptsDone: true, gptCount });
       } catch (e) {
         log(`GPT export skipped: ${e.message}`);
       }
@@ -1107,7 +1134,11 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
 
     // ── Fetch projects ────────────────────────────────────────────────
     const allProjects = [];
-    if (doProjs) {
+    const cachedProjects = reuse && Array.isArray(lists.projects);
+    if (doProjs && cachedProjects) {
+      allProjects.push(...lists.projects);
+      log(`LISTS    ${allProjects.length} project(s) from saved list`);
+    } else if (doProjs) {
       try {
         sendEvent("status", "Fetching projects...");
         let cursor = null;
@@ -1140,12 +1171,18 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
       }
     }
 
+    if (doProjs && !cachedProjects) saveLists({ projects: allProjects });
+
     // ── Map project conversation IDs → projectName ───────────────────
     // Done before the main conversation fetch so projectName is assigned
     // in a single pass (O(1) map lookup instead of O(n) find).
     const projectConvMap   = new Map(); // convId → projectName
     const projectConvExtra = [];        // convs only in project lists, not in main endpoint
-    if (doProjs && doConvs && allProjects.length) {
+    const cachedProjConvs = reuse && lists.projectConvMap;
+    if (doProjs && doConvs && cachedProjConvs) {
+      for (const [id, name] of Object.entries(lists.projectConvMap)) projectConvMap.set(id, name);
+      projectConvExtra.push(...(lists.projectConvExtra || []));
+    } else if (doProjs && doConvs && allProjects.length) {
       const seen = new Set();
       for (const proj of allProjects) {
         const projName = proj.name;
@@ -1167,6 +1204,10 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
           } catch { break; }
         }
       }
+    }
+
+    if (doProjs && doConvs && !cachedProjConvs && allProjects.length) {
+      saveLists({ projectConvMap: Object.fromEntries(projectConvMap), projectConvExtra });
     }
 
     // ── Export project metadata + resources ──────────────────────────
@@ -1252,8 +1293,12 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
     let listedConversations = []; // for the completeness report
     if (doConvs) {
       // ── Fetch all conversations ────────────────────────────────────
-      sendEvent("status", "Fetching conversation list...");
       let allConversations = [];
+      if (reuse && Array.isArray(lists.conversations)) {
+        allConversations = lists.conversations;
+        log(`LISTS    ${allConversations.length} conversation(s) from saved list`);
+      } else {
+      sendEvent("status", "Fetching conversation list...");
 
       let offset = 0;
       while (true) {
@@ -1289,6 +1334,9 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
         log(`ARCHIVED ${archivedCount} archived conversation(s) added`);
         if (archivedCount) sendEvent("status", `Found ${archivedCount} archived conversation(s).`);
       } catch (e) { log(`ARCHIVED list failed: ${e.message}`); }
+
+      saveLists({ conversations: allConversations });
+      } // end fetch conversation list
 
       // Add any project conversations not present in the main endpoint
       if (projectConvExtra.length) {
@@ -1709,6 +1757,10 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
           (inDumpOnly?.length ? ` · ${inDumpOnly.length} deleted chats ignored` : "") +
           (report.complete ? " — COMPLETE" : " — see _report.json");
         log(`REPORT   ${summary}`);
+        if (report.complete) {
+          // Everything is saved: the next run asks ChatGPT for new and changed chats again
+          try { unlinkSync(listsPath); log("LISTS    run complete — lists cleared, next run re-checks ChatGPT"); } catch {}
+        }
         sendEvent("status", summary);
       } catch (e) { log(`REPORT   failed: ${e.message}`); }
     }
