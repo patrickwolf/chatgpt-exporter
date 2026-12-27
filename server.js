@@ -729,7 +729,7 @@ function projectToMarkdown(proj) {
 
 // ── GPT markdown converter ────────────────────────────────────────────
 
-function gptToMarkdown(gizmo) {
+function gptToMarkdown(gizmo, files = []) {
   const display  = gizmo.display || {};
   const name     = display.name        || gizmo.name || "Untitled GPT";
   const desc     = display.description || "";
@@ -765,6 +765,12 @@ function gptToMarkdown(gizmo) {
   if (tools.length) {
     md += `## Tools\n\n`;
     for (const t of tools) md += `- ${t.type || t.name || JSON.stringify(t)}\n`;
+    md += "\n";
+  }
+
+  if (files.length) {
+    md += `## Knowledge files\n\n`;
+    for (const f of files) md += f.path ? `- [${f.name}](${f.path})\n` : `- ${f.name} *(not available)*\n`;
     md += "\n";
   }
 
@@ -1085,15 +1091,87 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
       sendEvent("status", `Resuming with lists saved ${new Date(lists.savedAt).toLocaleString()} — nothing is fetched twice`);
     }
 
+    // Files of a project or custom GPT ("knowledge" files). Already saved files are skipped;
+    // failures go on the retry list, files that are gone into the unavailable record.
+    // Returns [{ name, saved }] where saved is the file name in dir, or null.
+    const saveGizmoFiles = async ({ files, gizmoId, kind, name, dir, zipDir, status }) => {
+      const result = [];
+      if (!files.length) return result;
+      mkdirSync(dir, { recursive: true });
+      const resMap = readFileMap(dir); // fileId → saved name (null = gave up)
+      const saveResMap = () => writeFileSync(join(dir, FILEMAP_NAME), JSON.stringify(resMap, null, 2), "utf8");
+      for (let fi = 0; fi < files.length; fi++) {
+        const f = files[fi];
+        const rawId    = f.file_id || f.id || "";
+        const fileId   = rawId.startsWith("file") ? rawId : `file-${rawId}`;
+        const fileName = f.name || f.filename || rawId;
+        const pKey     = `proj:${fileId}`;
+        if (fileId in resMap && (resMap[fileId] === null || existsSync(join(dir, resMap[fileId])))) {
+          if (createZip && resMap[fileId]) zipPut(`${zipDir}/${resMap[fileId]}`, readFileSync(join(dir, resMap[fileId])));
+          result.push({ name: fileName, saved: resMap[fileId] });
+          continue;
+        }
+        sendEvent("status", status(fi + 1, files.length, fileName));
+        try {
+          const local = dump?.get(fileId, fileName);
+          if (local) fromDump++;
+          const { buffer, filename: dlName } = local || await downloadFile(fileId, token, fileName, null, gizmoId);
+          const safe = safeFileName(dlName || fileName);
+          writeFileSync(join(dir, safe), buffer);
+          zipPut(`${zipDir}/${safe}`, buffer);
+          resMap[fileId] = safe; saveResMap();
+          if (pKey in pending) { delete pending[pKey]; savePending(); }
+          log(`FILEOK   ${kind.toLowerCase()} "${name}" ${safe} (${kb(buffer.length)}) — ${local ? "copied from official export" : "downloaded"} [${fileId}]`);
+          result.push({ name: fileName, saved: safe });
+          if (!local) await sleep(DELAY);
+        } catch (e) {
+          log(`FILEFAIL ${kind.toLowerCase()} "${name}" ${fileName} (${fileId}): ${e.message}`);
+          const runs = isPermanentFileError(e.message) ? PENDING_MAX_RUNS : (pending[pKey]?.runs || 0) + 1;
+          if (runs >= PENDING_MAX_RUNS) {
+            recordUnavailable([{ convId: null, title: `${kind}: ${name}`, fileId, filename: fileName, type: `${kind.toLowerCase()}-file`,
+              error: e.message, runs, gaveUpAt: new Date().toISOString(), conversationFile: null }]);
+            resMap[fileId] = null; saveResMap();
+            delete pending[pKey];
+            log(`GAVEUP   ${kind.toLowerCase()} "${name}" file ${fileName}: ${e.message} — recorded in ${UNAVAILABLE_NAME}`);
+          } else {
+            pending[pKey] = { title: `${kind}: ${name} — ${fileName}`, runs };
+          }
+          savePending();
+          result.push({ name: fileName, saved: null });
+        }
+      }
+      return result;
+    };
+
+    // Save one GPT's knowledge files and its .md (uses only saved data, no list requests)
+    const gptsDir = join(rootDir, "gpts");
+    const writeGpt = async ({ id, name, fname, files, full }) => {
+      const saved = await saveGizmoFiles({
+        files, gizmoId: id, kind: "GPT", name, dir: join(gptsDir, fname), zipDir: `gpts/${fname}`,
+        status: (i, n, f) => `GPT "${name}" — downloading knowledge file ${i}/${n}: ${f}`,
+      });
+      const mdStr = gptToMarkdown(full, saved.map((x) => ({ ...x, path: x.saved && `${encodeURIComponent(fname)}/${encodeURIComponent(x.saved)}` })));
+      writeFileSync(join(gptsDir, `${fname}.md`), mdStr, "utf8");
+      zipPut(`gpts/${fname}.md`, mdStr);
+      log(`GPT      "${name}" saved — ${files.length} knowledge file(s), ${saved.filter((x) => x.saved).length} on disk`);
+    };
+
     // ── Export GPTs ──────────────────────────────────────────────────
     let gptCount = 0;
     if (doGpts && reuse && lists.gptsDone) {
       gptCount = lists.gptCount || 0;
       log(`GPT      already exported in this round (${gptCount}) — skipped`);
+      // Retry knowledge files that failed earlier, from the saved GPT data
+      for (const rec of lists.gptRecords || []) {
+        const hasPending = rec.files.some((f) => {
+          const raw = f.file_id || f.id || ""; return `proj:${raw.startsWith("file") ? raw : `file-${raw}`}` in pending;
+        });
+        if (hasPending) { try { await writeGpt(rec); } catch (e) { log(`GPT      "${rec.name}" retry failed: ${e.message}`); } }
+      }
     } else if (doGpts) {
+      const gptRecords = [];
       try {
         sendEvent("status", "Fetching your GPTs...");
-        const gptsDir = join(rootDir, "gpts");
         mkdirSync(gptsDir, { recursive: true });
         let cursor = null;
         while (true) {
@@ -1112,12 +1190,18 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
             const name   = gizmo.display?.name || gizmo.name || id;
             const safe   = sanitizeFilename(name);
             const fname  = `${safe}_${id.slice(0, 8)}`;
-            const mdPath = join(gptsDir, `${fname}.md`);
-            if (!existsSync(mdPath)) {
-              const mdStr = gptToMarkdown(gizmo);
-              writeFileSync(mdPath, mdStr, "utf8");
-              zipFiles.push({ path: `gpts/${fname}.md`, data: mdStr });
-            }
+            // Full details incl. knowledge files (the list only has a summary)
+            let detail = null;
+            try { detail = await apiGet(`gizmos/${id}`, token); await sleep(DELAY); }
+            catch (e) { log(`GPT      "${name}" details failed: ${e.message}`); }
+            const full  = detail?.gizmo ? { ...gizmo, ...detail.gizmo } : gizmo;
+            const files = detail?.files || item.resource?.files || item.files || gizmo.files || [];
+            const jsonStr = JSON.stringify(detail || item, null, 2);
+            writeFileSync(join(gptsDir, `${fname}.json`), jsonStr, "utf8");
+            zipPut(`gpts/${fname}.json`, jsonStr);
+            const rec = { id, name, fname, files, full };
+            gptRecords.push(rec);
+            await writeGpt(rec);
             gptCount++;
           }
           cursor = data.list?.cursor || data.cursor || data.next_cursor || null;
@@ -1126,7 +1210,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
         }
         sendEvent("status", `Exported ${gptCount} GPT(s).`);
         log(`GPT export done — ${gptCount} GPT(s)`);
-        saveLists({ gptsDone: true, gptCount });
+        saveLists({ gptsDone: true, gptCount, gptRecords });
       } catch (e) {
         log(`GPT export skipped: ${e.message}`);
       }
@@ -1227,51 +1311,12 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
           zipFiles.push({ path: `projects/${projSafe}/project-info.md`, data: infoMd });
 
           try {
-            const filesList = proj.files || [];
-            if (filesList.length) {
-              const resDir = join(projDir, "resources");
-              mkdirSync(resDir, { recursive: true });
-              // fileId → saved name (null = gave up); files already saved are not downloaded again
-              const resMap = readFileMap(resDir);
-              const saveResMap = () => writeFileSync(join(resDir, FILEMAP_NAME), JSON.stringify(resMap, null, 2), "utf8");
-              for (let fi = 0; fi < filesList.length; fi++) {
-                const f = filesList[fi];
-                const rawId    = f.file_id || f.id || "";
-                const fileId   = rawId.startsWith("file") ? rawId : `file-${rawId}`;
-                const fileName = f.name || f.filename || rawId;
-                const pKey     = `proj:${fileId}`;
-                if (fileId in resMap && (resMap[fileId] === null || existsSync(join(resDir, resMap[fileId])))) {
-                  if (createZip && resMap[fileId]) zipPut(`projects/${projSafe}/resources/${resMap[fileId]}`, readFileSync(join(resDir, resMap[fileId])));
-                  continue;
-                }
-                sendEvent("status", `Project ${pi + 1}/${allProjects.length} "${projName}" — downloading file ${fi + 1}/${filesList.length}: ${fileName}`);
-                try {
-                  const local = dump?.get(fileId, fileName);
-                  if (local) fromDump++;
-                  const { buffer, filename: dlName } = local || await downloadFile(fileId, token, fileName, null, proj.gizmoId);
-                  const safe = safeFileName(dlName || fileName);
-                  writeFileSync(join(resDir, safe), buffer);
-                  zipPut(`projects/${projSafe}/resources/${safe}`, buffer);
-                  resMap[fileId] = safe; saveResMap();
-                  if (pKey in pending) { delete pending[pKey]; savePending(); }
-                  log(`FILEOK   project "${projName}" ${safe} (${kb(buffer.length)}) — ${local ? "copied from official export" : "downloaded"} [${fileId}]`);
-                } catch (e) {
-                  log(`PROJECT  "${projName}" file failed: ${e.message}`);
-                  const runs = isPermanentFileError(e.message) ? PENDING_MAX_RUNS : (pending[pKey]?.runs || 0) + 1;
-                  if (runs >= PENDING_MAX_RUNS) {
-                    recordUnavailable([{ convId: null, title: `Project: ${projName}`, fileId, filename: fileName, type: "project-file",
-                      error: e.message, runs, gaveUpAt: new Date().toISOString(), conversationFile: null }]);
-                    resMap[fileId] = null; saveResMap();
-                    delete pending[pKey];
-                    log(`GAVEUP   project "${projName}" file ${fileName}: ${e.message} — recorded in ${UNAVAILABLE_NAME}`);
-                  } else {
-                    pending[pKey] = { title: `Project: ${projName} — ${fileName}`, runs };
-                  }
-                  savePending();
-                }
-              }
-            }
-          } catch { /* resources may not exist */ }
+            await saveGizmoFiles({
+              files: proj.files || [], gizmoId: proj.gizmoId, kind: "Project", name: projName,
+              dir: join(projDir, "resources"), zipDir: `projects/${projSafe}/resources`,
+              status: (i, n, f) => `Project ${pi + 1}/${allProjects.length} "${projName}" — downloading file ${i}/${n}: ${f}`,
+            });
+          } catch (e) { log(`PROJECT  "${projName}" files failed: ${e.message}`); }
 
           log(`PROJECT  "${projName}" exported`);
         }
@@ -1745,14 +1790,14 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
           conversationsSaved: listedConversations.length - missingJson.length,
           conversationsMissing: missingJson,
           conversationsWithMissingFiles: pendingKeys.filter((k) => !k.startsWith("proj:")).map((k) => ({ id: k, ...pending[k] })),
-          projectFilesMissing: pendingKeys.filter((k) => k.startsWith("proj:")).map((k) => ({ fileId: k.slice(5), ...pending[k] })),
+          projectAndGptFilesMissing: pendingKeys.filter((k) => k.startsWith("proj:")).map((k) => ({ fileId: k.slice(5), ...pending[k] })),
           filesUnavailable: unavailable.length,
           filesCopiedFromDumpThisRun: fromDump,
           deletedChatsInOfficialExport: inDumpOnly,
         };
         writeFileSync(join(rootDir, "_report.json"), JSON.stringify(report, null, 2), "utf8");
         const summary = `Report: ${report.conversationsSaved}/${report.conversationsListed} conversations saved · ` +
-          `${report.conversationsWithMissingFiles.length + report.projectFilesMissing.length} with missing files (retried next run) · ` +
+          `${report.conversationsWithMissingFiles.length + report.projectAndGptFilesMissing.length} with missing files (retried next run) · ` +
           `${report.filesUnavailable} files unavailable` +
           (inDumpOnly?.length ? ` · ${inDumpOnly.length} deleted chats ignored` : "") +
           (report.complete ? " — COMPLETE" : " — see _report.json");
