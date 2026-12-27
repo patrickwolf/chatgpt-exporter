@@ -13,9 +13,9 @@
  */
 
 import { createServer }                       from "node:http";
-import { writeFileSync, mkdirSync, existsSync, readFileSync, appendFileSync, unlinkSync, readdirSync, openSync, readSync, closeSync } from "node:fs";
+import { writeFileSync, mkdirSync, existsSync, readFileSync, appendFileSync, unlinkSync, readdirSync, openSync, readSync, closeSync, mkdtempSync, rmSync } from "node:fs";
 import { join, dirname, basename }             from "node:path";
-import { homedir }                            from "node:os";
+import { homedir, tmpdir }                    from "node:os";
 import { randomUUID }                         from "node:crypto";
 import { Buffer }                             from "node:buffer";
 import { execSync, spawn }                    from "node:child_process";
@@ -221,10 +221,12 @@ function needsDownload(map, dir, fileId) {
   const e = map[fileId];
   return typeof e === "string" ? !existsSync(join(dir, e)) : !e?.gone;
 }
-// Entry for a failed download: gone for good when ChatGPT says so, or after a few tries
+// Entry for a failed download. Gone for good only when ChatGPT itself says so (a JSON answer):
+// a 403 HTML page (Cloudflare) or bare 403 (expired download link) is not about the file,
+// and a 429 (rate limit) is not the file's fault, so it doesn't count as a try.
 function failedEntry(prev, msg) {
-  const tries = (prev?.tries || 0) + 1;
-  const gone  = /^HTTP (403|404|410|422)\b/.test(msg) || tries >= GIVE_UP_AFTER_TRIES;
+  const tries = (prev?.tries || 0) + (/^HTTP 429\b/.test(msg) ? 0 : 1);
+  const gone  = /^HTTP (404|410|422)\b|^HTTP 403: \{/.test(msg) || tries >= GIVE_UP_AFTER_TRIES;
   return gone ? { error: msg, tries, gone } : { error: msg, tries };
 }
 // Map entries → links used by the Markdown/HTML renderers
@@ -1234,21 +1236,16 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
 
             const convFilesDirFull = join(convFilesDir, fname);
             const savedMap = readFileMap(convFilesDirFull);
-            let saved = null; // saved conversation whose files are incomplete: no need to fetch it again
+            const savedConvo = existsSync(jsonPath) ? JSON.parse(readFileSync(jsonPath, "utf8")) : null;
+            // shortcut: chats saved before _filemap.json existed are not re-checked; delete a chat's .json to export it again
+            const incomplete = savedMap && savedConvo && extractFileReferences(savedConvo)
+              .some((r) => r.type !== "citation" && needsDownload(savedMap, convFilesDirFull, r.fileId));
+            const saved = incomplete ? savedConvo : null; // files incomplete: reuse it, no need to fetch it again
+            if (saved) log(`RESUME   "${title}" — downloading missing files`);
 
-            // Resume: new-format file exists
-            if (existsSync(jsonPath)) {
-              const convo = JSON.parse(readFileSync(jsonPath, "utf8"));
-              // shortcut: chats saved before _filemap.json existed are not re-checked; delete a chat's .json to export it again
-              const incomplete = savedMap && extractFileReferences(convo)
-                .some((r) => r.type !== "citation" && needsDownload(savedMap, convFilesDirFull, r.fileId));
-              if (incomplete) {
-                saved = convo;
-                log(`RESUME   "${title}" — downloading missing files`);
-              }
-            }
-            if (existsSync(jsonPath) && !saved) {
-              ensureHtml(JSON.parse(readFileSync(jsonPath, "utf8")), fname, fileLinks(savedMap, fname));
+            // Resume: new-format file exists and is complete
+            if (savedConvo && !saved) {
+              ensureHtml(savedConvo, fname, fileLinks(savedMap, fname));
               skipped++;
               const done = newCount + skipped + failed.length;
               if (skipped % 25 === 0 || done === total) {
@@ -1664,5 +1661,23 @@ export function startServer() {
   process.on("SIGTERM", () => { if (global._caffeinate) try { global._caffeinate.kill(); } catch {} process.exit(0); });
 }
 
+// Checks for the rules that decide which files are downloaded again (npm test)
+function selfTest() {
+  const assert = (ok, what) => { if (!ok) throw new Error(`selftest failed: ${what}`); };
+  assert(failedEntry(null, 'HTTP 403: {"detail":"Forbidden"}').gone, "403 from ChatGPT is gone");
+  assert(!failedEntry(null, "HTTP 403: <!DOCTYPE html>").gone, "403 HTML page is not gone");
+  assert(!failedEntry(null, "HTTP 403").gone, "bare 403 (expired link) is not gone");
+  assert(failedEntry(null, "HTTP 404: {}").gone, "404 is gone");
+  assert(failedEntry({ tries: 2 }, "HTTP 429: slow down").tries === 2, "429 does not count as a try");
+  assert(!failedEntry({ tries: 1 }, "HTTP 500").gone && failedEntry({ tries: 2 }, "HTTP 500").gone, "gone on the 3rd try");
+  const dir = mkdtempSync(join(tmpdir(), "selftest-"));
+  writeFileSync(join(dir, "a.png"), "x");
+  const map = { a: "a.png", b: "b.png", c: { tries: 1 }, d: { gone: true } };
+  assert(!needsDownload(map, dir, "a") && needsDownload(map, dir, "b"), "saved file skipped, deleted file downloaded again");
+  assert(needsDownload(map, dir, "c") && !needsDownload(map, dir, "d") && needsDownload(map, dir, "e"), "failed retried, gone skipped, new downloaded");
+  rmSync(dir, { recursive: true });
+  console.log("selftest ok");
+}
+
 // Auto-start when run directly (node server.js or npm start)
-startServer();
+if (process.argv.includes("--selftest")) selfTest(); else startServer();
