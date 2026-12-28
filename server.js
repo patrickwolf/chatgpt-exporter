@@ -535,7 +535,8 @@ function openDump(dumpDir) {
 
 // ChatGPT says the file is gone or not allowed: retrying won't help
 function isPermanentFileError(msg) {
-  return /^HTTP (403|404|410|422)\b/.test(msg || "");
+  // "No download_url: error / file_not_found / …" = ChatGPT answered 200 but the file is deleted or expired
+  return /^HTTP (403|404|410|422)\b|\/ file_not_found \//.test(msg || "");
 }
 
 // Conversations with missing files, kept on disk across runs and processed first on restart
