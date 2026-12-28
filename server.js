@@ -1374,7 +1374,9 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
 
             const convFilesDirFull = join(convFilesDir, fname);
             const savedMap = readFileMap(convFilesDirFull);
-            const savedConvo = existsSync(jsonPath) ? JSON.parse(readFileSync(jsonPath, "utf8")) : null;
+            let savedConvo = null;
+            try { if (existsSync(jsonPath)) savedConvo = JSON.parse(readFileSync(jsonPath, "utf8")); }
+            catch (e) { log(`BROKEN   "${title}" — saved file unreadable (${e.message}), fetching again`); } // e.g. left empty by a failed write
             // shortcut: chats saved before _filemap.json existed are not re-checked; delete a chat's .json to export it again
             const incomplete = savedMap && savedConvo && extractFileReferences(savedConvo)
               .some((r) => r.type !== "citation" && needsDownload(savedMap, convFilesDirFull, r.fileId));
