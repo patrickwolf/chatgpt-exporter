@@ -522,6 +522,21 @@ function openDump(dumpDir) {
       if (!/\.[a-z0-9]{2,5}$/i.test(filename)) filename += sniffExt(buffer);
       return { filename, buffer };
     },
+    // One conversation from the export (no tool/code messages, but all visible text), or null
+    conversation(id) {
+      for (const f of readdirSync(dumpDir).filter((f) => /^conversations(-\d+)?\.json$/.test(f))) {
+        try {
+          const c = JSON.parse(readFileSync(join(dumpDir, f), "utf8")).find((c) => (c.id || c.conversation_id) === id);
+          if (!c) continue;
+          // The export only keeps each node's parent (children lists are empty): rebuild them
+          const mapping = c.mapping || {};
+          for (const n of Object.values(mapping)) n.children = [];
+          for (const [nid, n] of Object.entries(mapping)) if (n.parent && mapping[n.parent]) mapping[n.parent].children.push(nid);
+          return c;
+        } catch { /* skip unreadable part */ }
+      }
+      return null;
+    },
     // conversation id → title, for the completeness report
     conversations() {
       const out = new Map();
@@ -1673,6 +1688,8 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
                 const saved = JSON.parse(readFileSync(jsonPath, "utf8"));
                 // Conversation got new messages since it was saved: fetch it again
                 changed = timeMs(item.update_time) - timeMs(saved.update_time) > 1000;
+                // Saved from the official export because ChatGPT failed: try for the full version again
+                if (saved._savedFromOfficialExport) { changed = true; log(`FALLBACK "${title}" — trying ChatGPT again for the full version`); }
                 if (changed) log(`UPDATED  "${title}" — changed since last export, fetching again`);
                 else needsFiles = missingFileRefs(saved, join(convFilesDir, fname)).length > 0;
               } catch (e) {
@@ -1767,9 +1784,17 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
             }
 
             // Only files are missing: reuse the saved JSON instead of fetching the conversation again
-            const convo   = needsFiles
-              ? JSON.parse(readFileSync(jsonPath, "utf8"))
-              : await apiGet(`conversation/${cid}`, token);
+            let convo;
+            if (needsFiles) convo = JSON.parse(readFileSync(jsonPath, "utf8"));
+            else try { convo = await apiGet(`conversation/${cid}`, token); }
+            catch (e) {
+              // ChatGPT keeps failing on some very large chats (HTTP 500 "Request timeout"):
+              // save the official export's version, and try for the full one on the next run
+              const local = /^HTTP 5\d\d\b/.test(e.message) && dump?.conversation(cid);
+              if (!local) throw e;
+              convo = { ...local, conversation_id: cid, _savedFromOfficialExport: `ChatGPT failed (${e.message.slice(0, 80)}); official export version, without tool and code messages` };
+              log(`FALLBACK "${title}" — ${e.message.slice(0, 80)}: saved from the official export instead`);
+            }
             const jsonStr = JSON.stringify(convo, null, 2);
 
             // Download attached files
