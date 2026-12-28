@@ -78,19 +78,35 @@ function checkAccountBlocked(url, resp) {
   }
 }
 
+let onOffline = null; // (message) => void
 async function debugFetch(url, options = {}) {
-  if (abortReason) throw new Error(`STOPPED: ${abortReason}`);
-  const t0 = Date.now();
-  dbg(`FETCH → ${url}`);
-  try {
-    const resp = await fetch(url, options);
-    dbg(`FETCH ← ${url}`, `HTTP ${resp.status} (${Date.now() - t0}ms)`);
-    checkAccountBlocked(url, resp);
-    return resp;
-  } catch (e) {
-    if (abortReason) throw e;
-    dbg(`FETCH ✗ ${url}`, `ERROR: ${e.message} — cause: ${e.cause?.message ?? e.cause ?? "(none)"}`);
-    throw e;
+  let offlineSince = 0, lastReport = 0;
+  while (true) {
+    if (abortReason) throw new Error(`STOPPED: ${abortReason}`);
+    const t0 = Date.now();
+    dbg(`FETCH → ${url}`);
+    try {
+      const resp = await fetch(url, options);
+      dbg(`FETCH ← ${url}`, `HTTP ${resp.status} (${Date.now() - t0}ms)`);
+      if (offlineSince && onOffline) onOffline(`Connection back after ${Math.round((Date.now() - offlineSince) / 60000)} min — continuing`);
+      checkAccountBlocked(url, resp);
+      return resp;
+    } catch (e) {
+      if (abortReason) throw e;
+      dbg(`FETCH ✗ ${url}`, `ERROR: ${e.message} — cause: ${e.cause?.message ?? e.cause ?? "(none)"}`);
+      // "fetch failed" = no answer at all (offline, DNS, connection lost): wait and retry the same
+      // request, as long as it takes. Other errors (e.g. a bad URL) are thrown as before.
+      if (e.message !== "fetch failed") throw e;
+      const now = Date.now();
+      if (!offlineSince) offlineSince = now;
+      if (onOffline && now - lastReport >= 10 * 60000) {
+        lastReport = now;
+        const mins = Math.round((now - offlineSince) / 60000);
+        onOffline(`No connection to ChatGPT (${e.cause?.code || e.cause?.message || "network error"})` +
+          `${mins ? ` for ${mins} min` : ""} — retrying about every minute`);
+      }
+      await sleep(vary(45000, 75000));
+    }
   }
 }
 
@@ -1198,6 +1214,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
     log(`Export started — output: ${rootDir} — concurrency: ${CONCURRENCY}`);
     onConfigChange = (m) => { log(`CONFIG   ${m}`); try { sendEvent("status", m.charAt(0).toUpperCase() + m.slice(1)); } catch {} };
     nextBreakAt = 0;
+    onOffline = (m) => { log(`OFFLINE  ${m}`); try { sendEvent("status", m); } catch { /* ignore */ } };
     onBreak = (ms) => {
       const m = `Short break — ${Math.round(ms / 1000)}s`;
       log(`BREAK    ${m}`);
@@ -2098,6 +2115,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
     onCooldown = null;     // reset cooldown hook for next run
     onConfigChange = null;
     onBreak = null;
+    onOffline = null;
     onAbort = null;
     rateLimitHits = [];
     cooldownUntil = 0;
