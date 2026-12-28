@@ -1675,7 +1675,11 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
                 changed = timeMs(item.update_time) - timeMs(saved.update_time) > 1000;
                 if (changed) log(`UPDATED  "${title}" — changed since last export, fetching again`);
                 else needsFiles = missingFileRefs(saved, join(convFilesDir, fname)).length > 0;
-              } catch {}
+              } catch (e) {
+                // Unreadable saved file (e.g. left empty by a failed write): fetch the chat again
+                changed = true;
+                log(`BROKEN   "${title}" — saved file unreadable (${e.message}), fetching again`);
+              }
               if (needsFiles) log(`MISSING  "${title}" — downloading missing files (using saved JSON)`);
             }
             if (existsSync(jsonPath) && !needsFiles && !changed) {
