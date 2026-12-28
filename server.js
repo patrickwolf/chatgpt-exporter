@@ -1512,6 +1512,10 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
           const infoMd = projectToMarkdown(proj.gizmo);
           writeFileSync(join(projDir, "project-info.md"), infoMd, "utf8");
           zipFiles.push({ path: `projects/${projSafe}/project-info.md`, data: infoMd });
+          // Raw project data (instructions, settings, file list), so project-info.md can be re-rendered later
+          const projJson = JSON.stringify(proj, null, 2);
+          writeFileSync(join(projDir, "project.json"), projJson, "utf8");
+          zipPut(`projects/${projSafe}/project.json`, projJson);
 
           try {
             await saveGizmoFiles({
