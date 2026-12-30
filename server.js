@@ -170,9 +170,27 @@ function cfg() {
 let nextBreakAt = 0;  // when the next short break is due (0 = not scheduled yet)
 let onBreak     = null; // (breakMs) => void
 const vary = (lo, hi) => lo + Math.random() * (hi - lo);
+// Automatic pace: every rate limit makes all pauses 25% longer (up to 3x);
+// after each hour without one they get 25% shorter again, back down to the settings file
+let paceFactor = 1, paceChangedAt = 0;
+let onPace = null; // (message) => void
+const PACE_STEP = 1.25, PACE_MAX = 3, PACE_CALM_MS = 60 * 60000;
+function slowDown(now = Date.now()) {
+  const before = paceFactor;
+  paceFactor = Math.min(PACE_MAX, paceFactor * PACE_STEP);
+  paceChangedAt = now;
+  if (paceFactor !== before && onPace) try { onPace(`Rate limit — pauses now ${paceFactor.toFixed(2)}x the settings`); } catch { /* ignore */ }
+}
+function speedUpIfCalm(now = Date.now()) {
+  if (paceFactor === 1 || now - paceChangedAt < PACE_CALM_MS) return;
+  paceFactor = paceFactor / PACE_STEP < 1.01 ? 1 : paceFactor / PACE_STEP;
+  paceChangedAt = now;
+  if (onPace) try { onPace(`An hour without rate limits — pauses now ${paceFactor.toFixed(2)}x the settings`); } catch { /* ignore */ }
+}
 const delayMs = () => {
   const c = cfg();
-  let ms = (c.pauseBetweenRequestsSeconds + Math.random() * c.pauseRandomExtraSeconds) * 1000;
+  speedUpIfCalm();
+  let ms = (c.pauseBetweenRequestsSeconds + Math.random() * c.pauseRandomExtraSeconds) * 1000 * paceFactor;
   if (c.breakEveryMinutes > 0) {
     const now = Date.now();
     if (nextBreakAt && now >= nextBreakAt) {
@@ -266,6 +284,7 @@ async function retryOn429(fn, url) {
     const c = cfg();
     rateLimitHits = rateLimitHits.filter((t) => now - t < c.restWindowMinutes * 60000);
     rateLimitHits.push(now);
+    slowDown(now);
     const longRest = c.restAfterRateLimits > 0 && rateLimitHits.length >= c.restAfterRateLimits;
     const restExtraMin = Math.random() * c.restRandomExtraMinutes; // random part of this rest
     if (longRest) { waitMs = (c.restMinutes + restExtraMin) * 60000; rateLimitHits = []; attempt--; } // a rest doesn't use up a retry
@@ -1215,6 +1234,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
     onConfigChange = (m) => { log(`CONFIG   ${m}`); try { sendEvent("status", m.charAt(0).toUpperCase() + m.slice(1)); } catch {} };
     nextBreakAt = 0;
     onOffline = (m) => { log(`OFFLINE  ${m}`); try { sendEvent("status", m); } catch { /* ignore */ } };
+    onPace = (m) => { log(`PACE     ${m}`); try { sendEvent("status", m); } catch { /* ignore */ } };
     onBreak = (ms) => {
       const m = `Short break — ${Math.round(ms / 1000)}s`;
       log(`BREAK    ${m}`);
@@ -2115,6 +2135,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
     onCooldown = null;     // reset cooldown hook for next run
     onConfigChange = null;
     onBreak = null;
+    onPace = null;
     onOffline = null;
     onAbort = null;
     rateLimitHits = [];
