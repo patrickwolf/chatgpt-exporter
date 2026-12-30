@@ -73,7 +73,7 @@ const host = (u) => { try { return new URL(u).hostname.replace(/^www\./, ""); } 
 // Answer text: citation markers become small source links, Library and sandbox links point to local copies
 function answerText(msg, fileMap, byName) {
   let text = (msg.content?.parts || []).filter((p) => typeof p === "string").join("\n");
-  const refs = [...(msg.metadata?.content_references || [])].filter((r) => r.matched_text)
+  const refs = [...(msg.metadata?.content_references || [])].filter((r) => r.matched_text?.trim()) // some markers are a single space: never replace those
     .sort((a, b) => b.matched_text.length - a.matched_text.length);
   const sources = new Map();
   for (const r of msg.metadata?.content_references || []) {
@@ -121,7 +121,9 @@ function messagesOf(convo, fileMap) {
     if (!msg?.content) continue;
     const role = msg.author?.role, ct = msg.content.content_type;
     if (role === "system" || ct === "user_editable_context") continue;
-    if (role === "tool" || (role === "assistant" && ct !== "text")) {
+    // internal: tool results, and assistant messages that are not text for you (thoughts, code
+    // sent to python or another tool via recipient)
+    if (role === "tool" || (role === "assistant" && (ct !== "text" || (msg.recipient && msg.recipient !== "all")))) {
       for (const part of msg.content.parts || []) { const img = imageOf(part); if (img) pending.images.push(img); }
       for (const att of msg.metadata?.attachments || []) { const f = fileOf(att); if (f.href && !pending.files.some((x) => x.href === f.href)) pending.files.push(f); }
       continue;
@@ -228,7 +230,7 @@ document.querySelectorAll('.md').forEach(function (el) {
   var text = new TextDecoder().decode(Uint8Array.from(atob(el.dataset.md), function (c) { return c.charCodeAt(0); }));
   try { el.innerHTML = marked.parse(text, { breaks: true }); } catch (e) { el.textContent = text; }
 });
-var a = document.querySelector('nav .active'); if (a) a.scrollIntoView({ block: 'center' });
+var a = document.querySelector('nav .active'); if (a) a.parentNode.scrollTop = a.offsetTop - a.parentNode.clientHeight / 2;
 </script>
 </body></html>`;
 }
