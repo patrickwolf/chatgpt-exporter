@@ -625,6 +625,8 @@ function conversationToMarkdown(convo, fileMap = {}) {
           // Tool output is internal, except generated images (DALL·E / GPT-4o image gen)
           const imgs = toolImagePaths(msg, fileMap);
           if (imgs.length) lines.push(`## Assistant\n\n${imgs.map((p) => `![image](${p})`).join("\n")}\n`);
+          const atts = (msg.metadata?.attachments || []).filter((a) => a.id && fileMap[a.id]);
+          if (atts.length) lines.push(`## Files used by a tool\n\n${atts.map((a) => `📎 [${a.name || "attachment"}](${fileMap[a.id]})`).join("\n")}\n`);
           queue.push(...(node.children || []));
           continue;
         }
@@ -724,11 +726,14 @@ function conversationToHtml(convo, fileMap = {}, allConversations = [], currentF
     system_error: "Error", text: "Tool output",
   };
 
+  const attachmentsHtml = (atts) => atts.length ? `<div class="attachments">${atts.map((a) =>
+    `<a class="attachment" href="${escapeHtml(a.path)}" target="_blank"><span class="att-icon">📎</span><span class="att-name">${escapeHtml(a.name)}</span></a>`
+  ).join("")}</div>` : "";
   const messagesHtml = messages.map((m) => {
     if (m.isInternal) {
       const label = INTERNAL_LABELS[m.contentType] || "Internal context";
       const b64   = Buffer.from(m.text, "utf8").toString("base64");
-      return `<details class="thinking"><summary>${label}</summary><div class="thinking-content md-content" dir="auto" data-md="${b64}"></div></details>`;
+      return `<details class="thinking"><summary>${label}</summary><div class="thinking-content md-content" dir="auto" data-md="${b64}"></div></details>${attachmentsHtml(m.attachments)}`;
     }
     const roleClass = m.role === "user" ? "user" : "assistant";
     let content = "";
@@ -743,11 +748,7 @@ function conversationToHtml(convo, fileMap = {}, allConversations = [], currentF
         `<a href="${escapeHtml(s)}" target="_blank"><img src="${escapeHtml(s)}" alt="image" loading="lazy"></a>`
       ).join("")}</div>`;
     }
-    if (m.attachments.length) {
-      content += `<div class="attachments">${m.attachments.map((a) =>
-        `<a class="attachment" href="${escapeHtml(a.path)}" target="_blank"><span class="att-icon">📎</span><span class="att-name">${escapeHtml(a.name)}</span></a>`
-      ).join("")}</div>`;
-    }
+    content += attachmentsHtml(m.attachments);
     return `<div class="message ${roleClass}">${content}</div>`;
   }).join("\n");
 
@@ -1743,7 +1744,16 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
             if (existsSync(jsonPath) && !needsFiles && !changed) {
               if (cid in pending) { delete pending[cid]; savePending(); }
               log(`SKIP     "${title}" — already complete`);
-              ensureHtml(JSON.parse(readFileSync(jsonPath, "utf8")), fname);
+              try {
+                const convo = JSON.parse(readFileSync(jsonPath, "utf8"));
+                const fileMap = readFileMap(join(convFilesDir, fname));
+                if (fmts.markdown) { mkdirSync(convMdDir, { recursive: true }); writeFileSync(join(convMdDir, `${fname}.md`), conversationToMarkdown(convo, fileMap), "utf8"); }
+                if (fmts.html) {
+                  const groupKey = baseDirParts.length ? baseDirParts.join("/") : "__root__";
+                  mkdirSync(convHtmlDir, { recursive: true });
+                  writeFileSync(join(convHtmlDir, `${fname}.html`), conversationToHtml(convo, fileMap, convosByGroup[groupKey] || [], fname), "utf8");
+                }
+              } catch (e) { log(`RENDER   "${title}" — could not render again: ${e.message}`); }
               skipped++;
               const done = newCount + skipped + failed.length;
               if (skipped % 25 === 0 || done === total) {
