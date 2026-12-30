@@ -23,6 +23,42 @@ OpenAI's built-in data export is slow, gives you a single massive JSON blob, and
 - **Zero dependencies** — only built-in Node.js modules
 - **Web UI** — clean local interface, no terminal required after startup
 
+## How to run it: download, then render
+
+The tool works in two steps that run separately:
+
+1. **Download** (`server.js`, web UI): fetches your chats, projects, GPTs and files from ChatGPT and saves the raw data as JSON. This is the slow part, because ChatGPT only allows about one request per minute over a long run.
+2. **Render** (`tools/render.mjs`, command line): turns the saved JSON into Markdown and HTML pages. It never contacts ChatGPT, so you can run it again whenever you like, for example after a layout improvement.
+
+### 1. Download
+
+```bash
+npm start            # or: node server.js
+```
+
+Open http://127.0.0.1:8523, paste your session (see [Get your session token](#get-your-session-token)), choose an output folder and start.
+
+- **Official export (optional, recommended):** in ChatGPT, Settings → Data controls → Export data, unzip it, and enter the folder in the web UI. Files found there are copied instead of downloaded (no request to ChatGPT). If ChatGPT fails to return a chat, the chat is saved from the export instead and fetched again on the next run.
+- **Stop and restart any time:** nothing is fetched twice. Saved chats are skipped unless they changed in ChatGPT; missing files are retried on the next run.
+- **Settings while it runs:** `<output>/_config.json` is created on the first run and re-read every few seconds: pauses between requests (separately for files), short breaks, rests after rate limits, retries. The tool also slows itself down after a rate limit and speeds up again after a calm hour.
+- **It stops by itself** on 401/403 (token expired or account check): get a fresh token and start again. Without a connection it waits and retries about every minute.
+- **Logs:** `<output>/logs/latest.log` (one line per request, file and decision). Files that can never be downloaded are listed in `_unavailable-files.json`; files still to retry in `_pending-files.json`.
+
+### 2. Render
+
+```bash
+node tools/render.mjs <output folder> [--official-export <export folder>] [--self-contained] [--only <text>]
+```
+
+- Writes `markdown/<chat>.md` (for Obsidian: frontmatter, your messages as callouts, cards as callouts) and `html/<chat>.html` next to each `json/` folder, plus:
+  - `index.html` with an overview of all projects, and `index.html` + `project-info.md/.html` in every project folder (settings, instructions, project files, GPTs used, and everything the project relies on outside its folder).
+- Shows what a person needs: your messages, the answers (including ChatGPT's cards), images, files and web sources. ChatGPT's internal steps (code runs, searches, thinking) are left out of the pages; they stay in the JSON.
+- `--official-export`: lets links to ChatGPT Library files point to the saved copies.
+- `--self-contained`: hard-links (no extra space; copies if hard links fail) the custom GPTs each project uses into `projects/<name>/gpts/`, so a project folder can be zipped and handed to someone on its own. Project info then shows "Self-contained: yes" unless the chats also link to Google Drive/Gmail or ChatGPT Library files.
+- `--only <text>`: render only chats whose file name contains the text (skips the index pages).
+- Run it again after every download run: the downloader writes simpler pages of its own when it finishes.
+- All pages have a light/dark switch (◐ top right; "Auto" follows your system).
+
 ## Output structure
 
 ```
@@ -34,13 +70,17 @@ chatgpt-export/
 ├── files/            ← images and attachments per conversation
 ├── projects/
 │   └── Project Name/
-│       ├── project-info.md
+│       ├── index.html    ← this project only (written by the render step)
+│       ├── project-info.md / project.json
 │       ├── resources/    ← uploaded project files (PDFs, images, etc.)
 │       ├── json/
 │       ├── markdown/
 │       └── html/
-├── gpts/             ← your custom GPTs as Markdown
-└── logs/             ← export run logs
+├── gpts/             ← your custom GPTs (Markdown, JSON, knowledge files)
+├── logs/             ← export run logs (latest.log)
+├── _config.json      ← settings, re-read while a download runs
+├── _unavailable-files.json ← files ChatGPT no longer has
+└── _assets/          ← offline copy of the Markdown viewer used by the HTML pages
 ```
 
 ## Installation
