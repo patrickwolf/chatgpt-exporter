@@ -2,19 +2,23 @@
 // Render the archive's saved chats (json/*.json + files/*/_filemap.json) into readable Markdown and HTML.
 // Reads only local files, never contacts ChatGPT, so it can be run again whenever the layout improves.
 //
-//   node tools/render.mjs <archive folder> [--official-export <folder>] [--only <text in file name>]
+//   node tools/render.mjs <archive folder> [--official-export <folder>] [--only <text in file name>] [--self-contained]
 //
 // Writes markdown/<chat>.md (Obsidian-friendly: frontmatter, your messages as callouts, cards as callouts)
 // and html/<chat>.html next to each json/ folder. Shows what a person needs: your messages, the answers,
 // images, files and web sources. ChatGPT's internal steps (code runs, searches, file reads) are left out;
 // they stay in the JSON.
-import { readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync } from "node:fs";
+// Also writes index.html (all projects), and per project index.html + project-info.md/.html (settings,
+// instructions, GPTs used, and what lies outside the project folder). --self-contained hard-links the
+// GPTs a project uses into projects/<name>/gpts/, so the project folder can be handed on by itself.
+import { readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync, statSync, linkSync, copyFileSync } from "node:fs";
 import { join, basename, dirname, relative, sep } from "node:path";
 import { genuiToHtmlMarkdown, genuiToObsidian, GENUI_CSS } from "./genui.mjs";
 
 const args = process.argv.slice(2);
 const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args.splice(i, 2)[1] : null; };
-const exportDir = opt("--official-export"), only = opt("--only");
+const flag = (name) => { const i = args.indexOf(name); return i >= 0 ? !!args.splice(i, 1) : false; };
+const exportDir = opt("--official-export"), only = opt("--only"), selfContained = flag("--self-contained");
 const root = args[0];
 if (!root || !existsSync(root)) { console.error("Usage: node tools/render.mjs <archive folder> [--official-export <folder>] [--only <text>]"); process.exit(1); }
 
@@ -177,7 +181,7 @@ function toMarkdown(convo, msgs, project) {
 const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
 const isImg = (p) => /\.(png|jpe?g|gif|webp|svg)$/i.test(p);
-function toHtml(convo, msgs, sidebar, assetsRel) {
+function toHtml(convo, msgs, sidebar, assetsRel, homeLabel) {
   const title = convo.title || "Untitled";
   const date = convo.create_time ? iso(convo.create_time).replace("T", " ").slice(0, 16) + " UTC" : "";
   const filesHtml = (fs) => fs.length ? `<div class="files">${fs.map((f) => f.href
@@ -192,7 +196,7 @@ function toHtml(convo, msgs, sidebar, assetsRel) {
       `<li><a href="${esc(u)}" target="_blank">${esc(t)}</a> <span class="where">${esc(host(u))}</span></li>`).join("")}</ul></details>` : "";
     return `<div class="msg assistant"><div class="md" data-md="${b64(genuiToHtmlMarkdown(m.text))}"></div>${imagesHtml(m.images)}${filesHtml(m.files)}${sources}</div>`;
   }).join("\n");
-  const side = sidebar.map((c) => `<a class="${c.active ? "item active" : "item"}" href="${esc(encodeURIComponent(c.fname))}.html" title="${esc(c.title)}">${esc(c.title)}</a>`).join("");
+  const side = `<a class="item home" href="../index.html" target="_top">← ${esc(homeLabel)}</a>` + sidebar.map((c) => `<a class="${c.active ? "item active" : "item"}" href="${esc(encodeURIComponent(c.fname))}.html" title="${esc(c.title)}">${esc(c.title)}</a>`).join("");
   return `<!DOCTYPE html>
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)}</title>
@@ -200,7 +204,7 @@ function toHtml(convo, msgs, sidebar, assetsRel) {
 *{box-sizing:border-box} body{margin:0;display:flex;font-family:-apple-system,"Segoe UI",Roboto,sans-serif;font-size:15.5px;line-height:1.6;color:#0d0d0d;background:#fff}
 nav{width:270px;min-width:270px;height:100vh;position:sticky;top:0;overflow-y:auto;background:#f9f9f9;border-right:1px solid #e5e5e5;padding:12px 8px}
 nav .item{display:block;padding:7px 10px;border-radius:8px;font-size:13px;color:#0d0d0d;text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-nav .item:hover{background:#ececec} nav .item.active{background:#e3e3e3;font-weight:600}
+nav .item:hover{background:#ececec} nav .item.home{color:#6b6b6b;margin-bottom:6px} nav .item.active{background:#e3e3e3;font-weight:600}
 main{flex:1;min-width:0} header,.chat{max-width:780px;margin:0 auto;padding:0 24px} header{padding-top:32px;padding-bottom:12px;border-bottom:1px solid #eee}
 header h1{font-size:22px;margin:0} header .date{color:#6b6b6b;font-size:13px;margin-top:4px}
 .chat{padding-top:24px;padding-bottom:80px} .msg{margin:0 0 28px}
@@ -214,7 +218,7 @@ header h1{font-size:22px;margin:0} header .date{color:#6b6b6b;font-size:13px;mar
 .files{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px} .file{display:inline-flex;gap:6px;align-items:center;border:1px solid #e5e5e5;background:#fafafa;border-radius:8px;padding:5px 10px;font-size:13px;color:#0d0d0d;text-decoration:none;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .file.missing{color:#888} .where{color:#888;font-size:12px}
 .sources{margin-top:8px;font-size:13px} .sources summary{cursor:pointer;color:#6b6b6b} .sources ul{margin:6px 0;padding-left:20px}
-@media (max-width:800px){nav{display:none}}
+@media (max-width:800px){nav{display:none}} .framed nav{display:none}
 ${GENUI_CSS}
 .g-svg svg{max-width:100%;height:auto}
 </style></head><body>
@@ -226,6 +230,7 @@ ${GENUI_CSS}
 if (!window.marked) document.write('<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"><\\/script>');
 </script>
 <script>
+if (window.top !== window) document.body.classList.add('framed'); // inside an index page, which has its own list
 document.querySelectorAll('.md').forEach(function (el) {
   var text = new TextDecoder().decode(Uint8Array.from(atob(el.dataset.md), function (c) { return c.charCodeAt(0); }));
   try { el.innerHTML = marked.parse(text, { breaks: true }); } catch (e) { el.textContent = text; }
@@ -235,11 +240,108 @@ var a = document.querySelector('nav .active'); if (a) a.parentNode.scrollTop = a
 </body></html>`;
 }
 
+// ── Project info and index pages ──────────────────────────────────────────
+// A Markdown page shown as HTML (project info, GPT info), with the same look as the chats
+function mdPage(title, md, assetsRel) {
+  return `<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)}</title>
+<style>body{margin:0;font-family:-apple-system,"Segoe UI",Roboto,sans-serif;font-size:15.5px;line-height:1.6;color:#0d0d0d}
+.md{max-width:820px;margin:0 auto;padding:28px 24px 80px} .md a{color:#1a7f64} .md h1{font-size:24px} .md h2{font-size:19px;margin-top:28px;border-bottom:1px solid #eee;padding-bottom:4px}
+.md code{background:#f0f0f0;border-radius:4px;padding:1px 5px;font-size:14px} .md pre{background:#f6f6f6;padding:12px;border-radius:8px;white-space:pre-wrap}
+.md table{border-collapse:collapse} .md th,.md td{border:1px solid #e5e5e5;padding:5px 9px;text-align:left} .md blockquote{border-left:3px solid #ddd;margin:8px 0;padding-left:12px;color:#555}</style></head>
+<body><div class="md" data-md="${b64(md)}"></div>
+<script src="${assetsRel}/marked.min.js"></script>
+<script>if (!window.marked) document.write('<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"><\\/script>');</script>
+<script>var el = document.querySelector('.md'), t = new TextDecoder().decode(Uint8Array.from(atob(el.dataset.md), function (c) { return c.charCodeAt(0); }));
+try { el.innerHTML = marked.parse(t); } catch (e) { el.textContent = t; }
+document.querySelectorAll('.md a[href$="index.html"]').forEach(function (a) { a.target = '_top'; });</script>
+</body></html>`;
+}
+
+// Viewer: a list on the left, the chosen page on the right. groups = [{ name, items: [{ title, href, meta }] }]
+function indexPage(title, groups, start) {
+  const link = (i) => `<a class="${i.meta ? "item meta" : "item"}" href="${esc(enc(i.href))}" target="view">${esc(i.title)}</a>`;
+  const list = groups.map((g) => !g.name ? g.items.map(link).join("") : `<details${groups.length === 1 ? " open" : ""}><summary>${esc(g.name)} <span class="n">${g.items.filter((i) => !i.meta).length}</span></summary>` +
+    g.items.map(link).join("") + `</details>`).join("");
+  return `<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)}</title>
+<style>*{box-sizing:border-box} body{margin:0;display:flex;height:100vh;font-family:-apple-system,"Segoe UI",Roboto,sans-serif;color:#0d0d0d}
+nav{width:300px;min-width:300px;overflow-y:auto;background:#f9f9f9;border-right:1px solid #e5e5e5;padding:10px 8px}
+h1{font-size:16px;margin:4px 8px 10px} input{width:100%;padding:7px 10px;border:1px solid #ddd;border-radius:8px;margin-bottom:8px;font-size:13px}
+summary{cursor:pointer;padding:6px 8px;font-weight:600;font-size:14px;border-radius:8px} summary:hover{background:#ececec} .n{color:#999;font-weight:400;font-size:12px}
+.item{display:block;padding:5px 10px 5px 22px;border-radius:8px;font-size:13px;color:#0d0d0d;text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.item:hover{background:#ececec} .item.on{background:#e3e3e3;font-weight:600} .item.meta{color:#6b6b6b;font-style:italic}
+iframe{flex:1;border:none;height:100vh}</style></head>
+<body><nav><h1>${esc(title)}</h1><input placeholder="Search titles…" oninput="filter(this.value)">${list}</nav>
+<iframe name="view" src="${esc(start ? enc(start) : "about:blank")}"></iframe>
+<script>
+document.querySelectorAll('.item').forEach(function (a) { a.onclick = function () { document.querySelectorAll('.item.on').forEach(function (x) { x.classList.remove('on'); }); a.classList.add('on'); }; });
+function filter(q) { q = q.toLowerCase(); document.querySelectorAll('details').forEach(function (d) {
+  var any = false; d.querySelectorAll('.item').forEach(function (a) { var ok = !q || a.textContent.toLowerCase().indexOf(q) >= 0; a.style.display = ok ? '' : 'none'; any = any || ok; });
+  d.style.display = any ? '' : 'none'; if (q) d.open = any; }); }
+</script></body></html>`;
+}
+
+const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+const enc = (p) => p.split("/").map(encodeURIComponent).join("/");
+// link to a local path (encoded) or a web address (as is)
+const mdLink = (label, href) => `[${label.replace(/[[\]]/g, "")}](${/^https?:/.test(href) ? mdUrl(href) : enc(href)})`;
+// project-info.md: settings, instructions, knowledge files, GPTs used, and everything the chats rely on outside the project folder
+function projectInfo(dir, name, stats, gpts, gptHref) {
+  const proj = readJson(join(dir, "project.json"), {}), g = proj.gizmo || {};
+  const resources = existsSync(join(dir, "resources")) ? readdirSync(join(dir, "resources")).filter((f) => !f.startsWith(".")).sort() : [];
+  const used = [...stats.gpts].sort((a, b) => b[1].size - a[1].size);
+  const drive = stats.links, lib = stats.library;
+  const outside = (selfContained ? 0 : used.length) + drive.size + lib.size;
+  const L = [`# ${g.display?.name || name}`, ""];
+  if (g.display?.description) L.push(g.display.description, "");
+  L.push(`- **Chats saved:** ${stats.chats}`);
+  if (g.created_at) L.push(`- **Created:** ${String(g.created_at).slice(0, 10)}`);
+  if (g.memory_scope) L.push(`- **Memory:** ${/project/.test(g.memory_scope) ? "project only (chats here only see other chats of this project)" : "shared (chats here could also use what ChatGPT remembered from your other chats)"}`);
+  L.push(`- **Self-contained:** ${outside ? `no, ${plural(outside, "thing")} outside this folder (see below)` : "yes, everything that was saved is in this folder"}`);
+  if (proj.gizmoId) L.push(`- **Open in ChatGPT:** https://chatgpt.com/g/${g.short_url || proj.gizmoId}/project`);
+  L.push("", "## Instructions", "", g.instructions ? g.instructions.split("\n").map((l) => `> ${l}`).join("\n") : "*None.*", "");
+  L.push("## Project files", "", resources.length ? resources.map((f) => `- ${mdLink(f, `resources/${f}`)}`).join("\n") : "*None.*", "");
+  L.push("## GPTs used", "");
+  if (!used.length) L.push("*No custom GPT answered in this project's chats.*", "");
+  for (const [id, chats] of used) {
+    const gpt = gpts.get(id.slice(0, 8));
+    L.push(`### ${gpt ? mdLink(gpt.name, gptHref(gpt)) : `${id} *(not one of your GPTs, not saved)*`}`, "",
+      `Used in ${plural(chats.size, "chat")}: ${[...chats].sort().map(([f, t]) => mdLink(t, `html/${f}.html`)).join(", ")}`, "");
+  }
+  L.push("## Outside this project folder", "");
+  if (!outside) L.push("*Nothing. You can hand on this folder as it is.*", "");
+  if (used.length && !selfContained) L.push(`- **${plural(used.length, "custom GPT")}** (see above), in the archive's gpts/ folder. Render with --self-contained to put them in this folder.`);
+  if (drive.size) L.push(`- **${plural(drive.size, "Google Drive/Gmail file")}**, linked and not downloaded; opening them needs access to that account:`, "",
+    ...[...drive].map(([url, c]) => `  - ${mdLink(c.name, url)} (${c.where}) in ${mdLink(c.title, `html/${c.fname}.html`)}`));
+  if (lib.size) L.push(`- **${plural(lib.size, "ChatGPT Library file")}**, not in the official export; opening them needs the ChatGPT account:`, "",
+    ...[...lib].map(([url, c]) => `  - ${mdLink(c.name, url)} in ${mdLink(c.title, `html/${c.fname}.html`)}`));
+  // Not saved anywhere: ChatGPT no longer has them and they are not in the official export
+  const missing = new Map();
+  for (const m of stats.missing) {
+    if (!missing.has(m.fname)) missing.set(m.fname, { title: m.title, names: new Set() });
+    missing.get(m.fname).names.add(basename(m.name.trim()));
+  }
+  if (missing.size) {
+    const n = [...missing.values()].reduce((k, c) => k + c.names.size, 0);
+    L.push("", "## Files that could not be saved", "", `${plural(n, "file")} in ${plural(missing.size, "chat")}: ChatGPT no longer has them, and they are not in the official export.`, "",
+      ...[...missing].map(([f, c]) => `- ${mdLink(c.title, `html/${f}.html`)}: ${[...c.names].join(", ")}`));
+  }
+  return L.join("\n").replace(/\n{3,}/g, "\n\n") + "\n";
+}
+
 // ── Run over the archive ──────────────────────────────────────────────────
 const writeIfChanged = (p, s) => {
   try { if (readFileSync(p, "utf8") === s) return false; } catch {}
   mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, s, "utf8"); return true;
 };
+// Hard link (no extra disk space; same drive only), falling back to a copy
+function linkInto(src, dest) {
+  if (statSync(src).isDirectory()) { for (const n of readdirSync(src)) linkInto(join(src, n), join(dest, n)); return; }
+  if (existsSync(dest)) { if (statSync(dest).ino === statSync(src).ino) return; copyFileSync(src, dest); return; }
+  mkdirSync(dirname(dest), { recursive: true });
+  try { linkSync(src, dest); } catch { copyFileSync(src, dest); }
+}
 // A copy of the Markdown viewer the HTML pages use, so they also work offline
 const assetsDir = join(root, "_assets");
 if (!existsSync(join(assetsDir, "marked.min.js"))) {
@@ -248,6 +350,16 @@ if (!existsSync(join(assetsDir, "marked.min.js"))) {
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     mkdirSync(assetsDir, { recursive: true }); writeFileSync(join(assetsDir, "marked.min.js"), await r.text());
   } catch (e) { console.warn(`Could not save marked.min.js (${e.message}); pages will load it online`); }
+}
+
+// Saved GPTs: gpts/<name>_g-xxxxxx.json; chats name the full id, the folder its first 6 characters
+const gpts = new Map();
+const gptDir = join(root, "gpts");
+if (existsSync(gptDir)) for (const f of readdirSync(gptDir).filter((n) => n.endsWith(".json"))) {
+  const d = readJson(join(gptDir, f), {}), id = d.gizmo?.id || "", base = f.slice(0, -5);
+  if (!id) continue;
+  if (existsSync(join(gptDir, base + ".md"))) writeIfChanged(join(gptDir, base + ".html"), mdPage(d.gizmo.display?.name || base, readFileSync(join(gptDir, base + ".md"), "utf8"), "../_assets"));
+  gpts.set(id.slice(0, 8), { id, name: d.gizmo.display?.name || base, base });
 }
 
 const jsonDirs = [];
@@ -260,27 +372,76 @@ const jsonDirs = [];
 if (existsSync(join(root, "json"))) jsonDirs.includes(join(root, "json")) || jsonDirs.push(join(root, "json"));
 
 let rendered = 0, changed = 0, failed = 0;
-for (const dir of jsonDirs) {
+const groups = [], overview = [];
+for (const dir of jsonDirs.sort()) {
   const base = dirname(dir);
   const project = relative(root, base).split(sep)[0] === "projects" ? basename(base) : null;
   const names = readdirSync(dir).filter((n) => n.endsWith(".json")).sort().reverse();
   const chats = names.map((n) => ({ fname: n.slice(0, -5), title: null }));
-  const loaded = new Map();
+  const stats = { chats: 0, gpts: new Map(), links: new Map(), library: new Map(), missing: [] };
+  // Project folders get their own copy of the viewer script, so they work when handed on alone
+  const localAssets = join(base, "_assets");
+  if (project && existsSync(join(assetsDir, "marked.min.js"))) linkInto(join(assetsDir, "marked.min.js"), join(localAssets, "marked.min.js"));
+  const assetsRel = relative(join(base, "html"), project ? localAssets : assetsDir).split(sep).join("/");
+  const loaded = new Map(); // all titles first, for the chat list in every page
   for (const c of chats) {
     const convo = readJson(join(dir, c.fname + ".json"), null);
-    if (convo?.mapping) { c.title = convo.title || c.fname; if (!only || c.fname.includes(only)) loaded.set(c.fname, convo); }
+    if (convo?.mapping) { c.title = convo.title || c.fname; loaded.set(c.fname, convo); }
   }
   const sidebarAll = chats.filter((c) => c.title);
-  const assetsRel = relative(join(base, "html"), assetsDir).split(sep).join("/");
-  for (const [fname, convo] of loaded) {
+  for (const c of sidebarAll) {
+    const convo = loaded.get(c.fname);
+    if (only && !c.fname.includes(only)) continue;
     try {
-      const fileMap = readJson(join(base, "files", fname, "_filemap.json"), {});
+      const fileMap = readJson(join(base, "files", c.fname, "_filemap.json"), {});
       const msgs = messagesOf(convo, fileMap);
+      stats.chats++;
+      for (const node of Object.values(convo.mapping)) {
+        const gid = node.message?.metadata?.gizmo_id;
+        if (gid && !gid.startsWith("g-p-") && node.message.author?.role === "assistant") {
+          if (!stats.gpts.has(gid)) stats.gpts.set(gid, new Map());
+          stats.gpts.get(gid).set(c.fname, c.title);
+        }
+      }
+      for (const m of msgs) for (const [, label, url] of m.text.matchAll(/\[([^\]]*)\]\((https:\/\/chatgpt\.com\/library\?[^)\s]*)\)/g))
+        stats.library.set(url, { name: label || "Library file", title: c.title, fname: c.fname });
+      for (const m of msgs) for (const f of m.files) {
+        if (f.where) stats.links.set(f.href, { name: f.name, where: f.where, title: c.title, fname: c.fname });
+        else if (!f.href) stats.missing.push({ name: f.name, title: c.title, fname: c.fname });
+      }
       const md = toMarkdown(convo, msgs, project);
-      const html = toHtml(convo, msgs, sidebarAll.map((c) => ({ ...c, active: c.fname === fname })), assetsRel);
-      changed += writeIfChanged(join(base, "markdown", fname + ".md"), md) + writeIfChanged(join(base, "html", fname + ".html"), html) > 0;
+      const html = toHtml(convo, msgs, sidebarAll.map((x) => ({ ...x, active: x.fname === c.fname })), assetsRel, project || "All chats");
+      changed += writeIfChanged(join(base, "markdown", c.fname + ".md"), md) + writeIfChanged(join(base, "html", c.fname + ".html"), html) > 0;
       rendered++;
-    } catch (e) { failed++; console.warn(`FAILED ${fname}: ${e.message}`); }
+    } catch (e) { failed++; console.warn(`FAILED ${c.fname}: ${e.message}`); }
+    loaded.delete(c.fname);
   }
+  const items = sidebarAll.map((c) => ({ title: c.title, href: `html/${c.fname}.html` }));
+  if (only) continue; // index and project pages need every chat
+  if (!project) { groups.push({ name: "Chats without a project", prefix: relative(root, base).split(sep).join("/"), items }); continue; }
+  // GPTs this project uses: linked from the archive, or hard-linked into the project folder
+  if (selfContained) for (const id of stats.gpts.keys()) {
+    const g = gpts.get(id.slice(0, 8));
+    if (!g) continue;
+    for (const ext of [".json", ".md", ".html", ""]) if (existsSync(join(gptDir, g.base + ext))) linkInto(join(gptDir, g.base + ext), join(base, "gpts", g.base + ext));
+  }
+  const gptHref = (g) => (selfContained ? `gpts/${g.base}.html` : `${relative(base, gptDir).split(sep).join("/")}/${g.base}.html`);
+  const info = projectInfo(base, project, stats, gpts, gptHref);
+  overview.push(`| ${mdLink(project, `${relative(root, base).split(sep).join("/")}/index.html`)} | ${stats.chats} | ${info.match(/\*\*Self-contained:\*\* (yes|no)/)[1]} | ${stats.gpts.size || ""} | ${stats.links.size || ""} | ${stats.library.size || ""} | ${new Set(stats.missing.map((m) => m.fname + m.name)).size || ""} |`);
+  writeIfChanged(join(base, "project-info.md"), info);
+  writeIfChanged(join(base, "project-info.html"), mdPage(project, info, "_assets"));
+  const projItems = [{ title: "📋 Project info", href: "project-info.html", meta: true }, ...items];
+  writeIfChanged(join(base, "index.html"), indexPage(project, [{ name: project, items: projItems }], "project-info.html"));
+  groups.push({ name: project, prefix: relative(root, base).split(sep).join("/"), items: projItems });
 }
-console.log(`Rendered ${rendered} chats (${changed} changed, ${failed} failed) from ${jsonDirs.length} folders`);
+if (!only) {
+  const all = groups.sort((a, b) => (a.prefix === "") - (b.prefix === "") || a.name.localeCompare(b.name))
+    .map((g) => ({ name: g.name, items: g.items.map((i) => ({ ...i, href: g.prefix ? `${g.prefix}/${i.href}` : i.href })) }));
+  if (gpts.size) all.push({ name: "Custom GPTs", items: [...gpts.values()].sort((a, b) => a.name.localeCompare(b.name)).map((g) => ({ title: g.name, href: `gpts/${g.base}.html` })) });
+  const rootChats = groups.find((g) => g.prefix === "")?.items.length || 0;
+  writeIfChanged(join(root, "overview.html"), mdPage("Overview", [`# ChatGPT Archive`, "",
+    `${plural(overview.length, "project")}, ${plural(rootChats, "chat")} without a project, ${plural(gpts.size, "custom GPT")}. Each project folder has its own index.html.`, "",
+    "| Project | Chats | Self-contained | GPTs | Drive/Gmail links | Library links | Files not saved |", "|---|---:|---|---:|---:|---:|---:|", ...overview].join("\n"), "_assets"));
+  writeIfChanged(join(root, "index.html"), indexPage("ChatGPT Archive", [{ name: null, items: [{ title: "📋 Overview", href: "overview.html", meta: true }] }, ...all], "overview.html"));
+}
+console.log(`Rendered ${rendered} chats (${changed} changed, ${failed} failed) from ${jsonDirs.length} folders${only ? "" : "; index.html and project pages written"}${selfContained ? "; GPTs linked into their projects" : ""}`);
