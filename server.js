@@ -118,6 +118,8 @@ const CONFIG_NAME = "_config.json";
 const CONFIG_DEFAULTS = {
   pauseBetweenRequestsSeconds: 3,  // wait after every request to ChatGPT ...
   pauseRandomExtraSeconds: 5,      // ... plus a random 0..N extra, so there is no fixed rhythm
+  filePauseSeconds: 3,             // wait after downloading a file (one small request for its link) ...
+  filePauseRandomExtraSeconds: 5,  // ... plus a random 0..N extra
   breakEveryMinutes: 10,           // a short break about every N minutes (8–12 for 10; 0 = none) ...
   breakSeconds: 60,                // ... lasting about this long (45–75 s for 60)
   restAfterRateLimits: 3,          // this many rate limits ... (0 = never rest)
@@ -131,6 +133,8 @@ const CONFIG_HELP = {
   _help: "Changes are picked up within a few seconds while the export runs; no restart needed.",
   pauseBetweenRequestsSeconds: "Minimum wait after every request to ChatGPT. Higher = gentler, slower.",
   pauseRandomExtraSeconds: "Random extra wait (0 to this many seconds) added to every pause, so requests have no fixed rhythm.",
+  filePauseSeconds: "Minimum wait after downloading a file or image. Files copied from the official export never wait.",
+  filePauseRandomExtraSeconds: "Random extra wait (0 to this many seconds) added to every file pause.",
   breakEveryMinutes: "Take a short break about every this many minutes (randomly 80–120%), like a person would. 0 = no breaks.",
   breakSeconds: "Length of each short break in seconds (randomly 75–125%).",
   restAfterRateLimits: "After this many rate limits within restWindowMinutes, rest. 0 = never rest.",
@@ -187,10 +191,12 @@ function speedUpIfCalm(now = Date.now()) {
   paceChangedAt = now;
   if (onPace) try { onPace(`An hour without rate limits — pauses now ${paceFactor.toFixed(2)}x the settings`); } catch { /* ignore */ }
 }
-const delayMs = () => {
+const delayMs = (kind) => {
   const c = cfg();
   speedUpIfCalm();
-  let ms = (c.pauseBetweenRequestsSeconds + Math.random() * c.pauseRandomExtraSeconds) * 1000 * paceFactor;
+  const [base, extra] = kind === "file" ? [c.filePauseSeconds, c.filePauseRandomExtraSeconds]
+                                        : [c.pauseBetweenRequestsSeconds, c.pauseRandomExtraSeconds];
+  let ms = (base + Math.random() * extra) * 1000 * paceFactor;
   if (c.breakEveryMinutes > 0) {
     const now = Date.now();
     if (nextBreakAt && now >= nextBreakAt) {
@@ -1304,6 +1310,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
     {
       const c = initConfig(rootDir);
       const line = `pause ${c.pauseBetweenRequestsSeconds}–${c.pauseBetweenRequestsSeconds + c.pauseRandomExtraSeconds}s · ` +
+        `files ${c.filePauseSeconds}–${c.filePauseSeconds + c.filePauseRandomExtraSeconds}s · ` +
         (c.breakEveryMinutes > 0 ? `break ~${c.breakSeconds}s every ~${c.breakEveryMinutes} min · ` : "") +
         `rest ${c.restMinutes}–${c.restMinutes + c.restRandomExtraMinutes} min after ${c.restAfterRateLimits} rate limits in ${c.restWindowMinutes} min · ` +
         `${c.maxRetriesPerRequest} retries · give up files after ${c.giveUpFileAfterRuns} runs`;
@@ -1423,7 +1430,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
           if (pKey in pending) { delete pending[pKey]; savePending(); }
           log(`FILEOK   ${kind.toLowerCase()} "${name}" ${safe} (${kb(buffer.length)}) — ${local ? "copied from official export" : "downloaded"} [${fileId}]`);
           result.push({ name: fileName, saved: safe });
-          if (!local) await sleep(delayMs());
+          if (!local) await sleep(delayMs("file"));
         } catch (e) {
           if (abortReason) throw e;
           log(`FILEFAIL ${kind.toLowerCase()} "${name}" ${fileName} (${fileId}): ${e.message}`);
@@ -1945,7 +1952,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
                   writeFileSync(join(convFilesDirFull, FILEMAP_NAME), JSON.stringify(fileMap, null, 2), "utf8");
                   got++;
                   if (isRetry) { failedFiles--; log(`RETRYOK  "${title}" ${ref.filename} (${ref.fileId})`); }
-                  if (!local) await sleep(delayMs()); // only pause after real API calls
+                  if (!local) await sleep(delayMs("file")); // only pause after real API calls
                 } catch (e) {
                   if (abortReason) throw e;
                   lastError[ref.fileId] = e.message;
