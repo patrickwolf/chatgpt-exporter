@@ -97,7 +97,11 @@ function answerText(msg, fileMap, byName) {
     const f = library.get(lib), p = f && typeof fileMap[f.fileId] === "string" ? fileMap[f.fileId] : null;
     return `[${label || f?.name || "Library file"}](${p ? mdUrl(p) : url})`;
   });
-  text = text.replace(/\(sandbox:\/mnt\/data\/([^)]+)\)/g, (m, name) => byName.get(basename(name)) ? `(${mdUrl(byName.get(basename(name)))})` : m);
+  // Code-run files: the copy saved for this exact path, else a saved file with the same name
+  text = text.replace(/\((sandbox:\/(?:[^()\n]|\([^()\n]*\))+)\)/g, (m, path) => {
+    const p = typeof fileMap[path] === "string" ? fileMap[path] : byName.get(basename(path));
+    return p ? `(${mdUrl(p)})` : m;
+  });
   return { text: text.trim(), sources };
 }
 
@@ -177,6 +181,39 @@ function toMarkdown(convo, msgs, project) {
   return fm.join("\n") + body.join("\n").replace(/\n{3,}/g, "\n\n");
 }
 
+// ── Light/dark theme: follows the system until you pick one; the choice is shared by all pages ──
+const THEME_CSS = `
+html.dark body{background:#212121;color:#ececec} html.dark nav{background:#171717;border-color:#2f2f2f}
+html.dark nav .item,html.dark .item{color:#d6d6d6} html.dark nav .item:hover,html.dark .item:hover,html.dark summary:hover{background:#2a2a2a} html.dark nav .item.active,html.dark .item.on{background:#333}
+html.dark header{border-color:#2f2f2f} html.dark header .date,html.dark .where{color:#9a9a9a} html.dark .bubble{background:#303030}
+html.dark .md a,html.dark a{color:#5fd3b0} html.dark .md code{background:#2f2f2f} html.dark .md pre{background:#0d0d0d} html.dark .md th{background:#2a2a2a}
+html.dark .md th,html.dark .md td{border-color:#3a3a3a} html.dark .md blockquote{border-color:#444;color:#bbb} html.dark .md hr,html.dark .md h2{border-color:#333}
+html.dark .file{background:#2a2a2a;border-color:#3a3a3a;color:#ececec} html.dark .sources summary{color:#9a9a9a} html.dark input{background:#2a2a2a;border-color:#3a3a3a;color:#ececec}
+html.dark .g-card{background:#2a2a2a;border-color:#3a3a3a} html.dark .g-box.g-bg{background:#333} html.dark .g-caption,html.dark .c-muted,html.dark .c-secondary{color:#a0a0a0}
+html.dark .g-badge{background:#3a3a3a;color:#ddd} html.dark .g-divider{border-color:#3a3a3a} html.dark .g-button{border-color:#555;color:#ddd}
+html.dark .g-badge.c-success{background:#123d31;color:#6fe0bd} html.dark .g-badge.c-danger,html.dark .g-badge.c-error{background:#4a1d1d;color:#ff9b9b}
+html.dark .g-badge.c-warning{background:#4a3a12;color:#f5c66b} html.dark .g-badge.c-info,html.dark .g-badge.c-primary{background:#1c2f4f;color:#9cc2ff}
+html.dark .g-svg svg{background:#f5f5f5;border-radius:8px} html.dark img{opacity:.95}
+.theme-btn{position:fixed;top:10px;right:14px;z-index:9;border:1px solid #d0d0d0;background:#fff;color:#333;border-radius:999px;padding:3px 10px;font-size:12px;cursor:pointer}
+html.dark .theme-btn{background:#2a2a2a;border-color:#444;color:#ddd} .framed .theme-btn{display:none}`;
+const THEME_HEAD = `<script>(function () {
+  var mem = null;
+  function get() { try { return localStorage.getItem('theme') || mem || 'auto'; } catch (e) { return mem || 'auto'; } }
+  function set(t) { mem = t; try { localStorage.setItem('theme', t); } catch (e) {} }
+  function apply() { var t = get();
+    var dark = t === 'dark' || (t === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.classList.toggle('dark', dark);
+    var b = document.querySelector('.theme-btn'); if (b) b.textContent = { auto: '◐ Auto', light: '☀ Light', dark: '☾ Dark' }[t]; }
+  // an index page passes the choice to the page it shows
+  function tell() { var f = document.querySelector('iframe'); if (f && f.contentWindow) f.contentWindow.postMessage({ theme: get() }, '*'); }
+  window.cycleTheme = function () { set({ auto: 'light', light: 'dark', dark: 'auto' }[get()]); apply(); tell(); };
+  addEventListener('message', function (e) { if (e.data && e.data.theme) { set(e.data.theme); apply(); } });
+  addEventListener('DOMContentLoaded', function () { apply(); var f = document.querySelector('iframe'); if (f) f.addEventListener('load', tell); });
+  apply(); addEventListener('storage', apply);
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', apply);
+})();</script>`;
+const THEME_BTN = `<button class="theme-btn" onclick="cycleTheme()" title="Light, dark, or follow the system">◐ Auto</button>`;
+
 // ── HTML ──────────────────────────────────────────────────────────────────
 const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
@@ -221,7 +258,8 @@ header h1{font-size:22px;margin:0} header .date{color:#6b6b6b;font-size:13px;mar
 @media (max-width:800px){nav{display:none}} .framed nav{display:none}
 ${GENUI_CSS}
 .g-svg svg{max-width:100%;height:auto}
-</style></head><body>
+${THEME_CSS}
+</style>${THEME_HEAD}</head><body>${THEME_BTN}
 <nav>${side}</nav>
 <main><header><h1>${esc(title)}</h1>${date ? `<div class="date">${date}</div>` : ""}</header>
 <div class="chat">${body}</div></main>
@@ -230,7 +268,7 @@ ${GENUI_CSS}
 if (!window.marked) document.write('<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"><\\/script>');
 </script>
 <script>
-if (window.top !== window) document.body.classList.add('framed'); // inside an index page, which has its own list
+if (window.top !== window) document.documentElement.classList.add('framed'); // inside an index page, which has its own list
 document.querySelectorAll('.md').forEach(function (el) {
   var text = new TextDecoder().decode(Uint8Array.from(atob(el.dataset.md), function (c) { return c.charCodeAt(0); }));
   try { el.innerHTML = marked.parse(text, { breaks: true }); } catch (e) { el.textContent = text; }
@@ -248,8 +286,9 @@ function mdPage(title, md, assetsRel) {
 <style>body{margin:0;font-family:-apple-system,"Segoe UI",Roboto,sans-serif;font-size:15.5px;line-height:1.6;color:#0d0d0d}
 .md{max-width:820px;margin:0 auto;padding:28px 24px 80px} .md a{color:#1a7f64} .md h1{font-size:24px} .md h2{font-size:19px;margin-top:28px;border-bottom:1px solid #eee;padding-bottom:4px}
 .md code{background:#f0f0f0;border-radius:4px;padding:1px 5px;font-size:14px} .md pre{background:#f6f6f6;padding:12px;border-radius:8px;white-space:pre-wrap}
-.md table{border-collapse:collapse} .md th,.md td{border:1px solid #e5e5e5;padding:5px 9px;text-align:left} .md blockquote{border-left:3px solid #ddd;margin:8px 0;padding-left:12px;color:#555}</style></head>
-<body><div class="md" data-md="${b64(md)}"></div>
+.md table{border-collapse:collapse} .md th,.md td{border:1px solid #e5e5e5;padding:5px 9px;text-align:left} .md blockquote{border-left:3px solid #ddd;margin:8px 0;padding-left:12px;color:#555}${THEME_CSS}</style>${THEME_HEAD}
+<script>if (window.top !== window) document.documentElement.classList.add('framed');</script></head>
+<body>${THEME_BTN}<div class="md" data-md="${b64(md)}"></div>
 <script src="${assetsRel}/marked.min.js"></script>
 <script>if (!window.marked) document.write('<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"><\\/script>');</script>
 <script>var el = document.querySelector('.md'), t = new TextDecoder().decode(Uint8Array.from(atob(el.dataset.md), function (c) { return c.charCodeAt(0); }));
@@ -271,8 +310,8 @@ h1{font-size:16px;margin:4px 8px 10px} input{width:100%;padding:7px 10px;border:
 summary{cursor:pointer;padding:6px 8px;font-weight:600;font-size:14px;border-radius:8px} summary:hover{background:#ececec} .n{color:#999;font-weight:400;font-size:12px}
 .item{display:block;padding:5px 10px 5px 22px;border-radius:8px;font-size:13px;color:#0d0d0d;text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .item:hover{background:#ececec} .item.on{background:#e3e3e3;font-weight:600} .item.meta{color:#6b6b6b;font-style:italic}
-iframe{flex:1;border:none;height:100vh}</style></head>
-<body><nav><h1>${esc(title)}</h1><input placeholder="Search titles…" oninput="filter(this.value)">${list}</nav>
+iframe{flex:1;border:none;height:100vh} html.dark iframe{background:#212121}${THEME_CSS}</style>${THEME_HEAD}</head>
+<body>${THEME_BTN}<nav><h1>${esc(title)}</h1><input placeholder="Search titles…" oninput="filter(this.value)">${list}</nav>
 <iframe name="view" src="${esc(start ? enc(start) : "about:blank")}"></iframe>
 <script>
 document.querySelectorAll('.item').forEach(function (a) { a.onclick = function () { document.querySelectorAll('.item.on').forEach(function (x) { x.classList.remove('on'); }); a.classList.add('on'); }; });

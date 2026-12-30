@@ -68,7 +68,7 @@ let onAbort     = null; // optional callback: (reason) => void
 // 401 anywhere, or 403 on anything that isn't a single file, or a 403 web page (bot check)
 function checkAccountBlocked(url, resp) {
   if (resp.status !== 401 && resp.status !== 403) return;
-  const isFile  = /\/files\/|\/estuary\/|oaiusercontent|\.blob\.core\./.test(url);
+  const isFile  = /\/files\/|\/estuary\/|\/interpreter\/download|oaiusercontent|\.blob\.core\./.test(url);
   const isPage  = (resp.headers.get("content-type") || "").includes("text/html");
   if (resp.status === 401 || !isFile || isPage) {
     const where = url.replace(/^https:\/\/chatgpt\.com\/(backend|public)-api\//, "").split("?")[0];
@@ -266,7 +266,7 @@ async function waitForCooldown() {
 // What kind of request a URL is, for the rate-limit log
 function requestType(url = "") {
   const path = url.replace(/^https:\/\/chatgpt\.com\/(backend|public)-api\//, "");
-  if (/\/files\/|^files\/|\/estuary\/|oaiusercontent|\.blob\.core\./.test(url)) return { type: "file", path: path.split("?")[0] };
+  if (/\/files\/|^files\/|\/estuary\/|\/interpreter\/download|oaiusercontent|\.blob\.core\./.test(url)) return { type: "file", path: path.split("?")[0] };
   if (path.startsWith("conversation/")) return { type: "conversation", path: path.split("?")[0] };
   if (path.startsWith("conversations")) return { type: "chat list", path: path.includes("is_archived=true") ? "conversations (archived)" : "conversations" };
   if (path.startsWith("gizmos/discovery") || /^gizmos\/g-(?!p-)/.test(path)) return { type: "GPT", path: path.split("?")[0] };
@@ -479,6 +479,12 @@ function extractFileReferences(convo) {
     // Library files linked in the text (deleted ones and unknown ids can't be fetched: skipped)
     for (const part of msg.content?.parts || []) {
       if (typeof part !== "string") continue;
+      // Files made by ChatGPT's code runs, linked as [name](sandbox:/mnt/data/…): one per path, newest message first
+      if (msg.author?.role === "assistant") for (const [, path] of part.matchAll(SANDBOX_LINK)) {
+        let ref = refs.find((x) => x.type === "sandbox" && x.fileId === path);
+        if (!ref) refs.push(ref = { fileId: path, filename: sandboxName(path), type: "sandbox", messageIds: [] });
+        if (!ref.messageIds.includes(msg.id)) ref.messageIds.unshift(msg.id);
+      }
       for (const [, lib] of part.matchAll(LIBRARY_LINK)) {
         const f = libraryIndex.get(lib);
         if (f && !f.deleted && !seen.has(f.fileId)) {
@@ -499,6 +505,22 @@ function extractFileReferences(convo) {
     }
   }
   return refs;
+}
+
+const SANDBOX_LINK = /\]\((sandbox:\/(?:[^()\n]|\([^()\n]*\))+)\)/g;
+const sandboxName = (path) => { const n = path.split("/").pop() || "file"; try { return decodeURIComponent(n); } catch { return n; } };
+// A code-run file: ChatGPT gives a download link per message that made or showed it
+async function downloadSandboxFile(ref, token, convId) {
+  let lastError;
+  for (const mid of ref.messageIds) {
+    try {
+      const meta = await apiGet(`conversation/${convId}/interpreter/download?message_id=${encodeURIComponent(mid)}&sandbox_path=${encodeURIComponent(ref.fileId.replace(/^sandbox:/, ""))}`, token);
+      if (!meta.download_url) throw new Error(`No download_url: ${[meta.status, meta.error_code, meta.error_type, meta.error_message].filter(Boolean).join(" / ") || Object.keys(meta).join(",")}`);
+      const { buffer } = await apiFetchBinary(meta.download_url, token);
+      return { filename: meta.file_name || ref.filename, buffer };
+    } catch (e) { lastError = e; if (/^HTTP (401|429)\b/.test(e.message)) throw e; }
+  }
+  throw lastError || new Error("No message to download it from");
 }
 
 async function downloadFile(fileId, token, fallbackName, debugLog, gizmoId) {
@@ -1932,6 +1954,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
                   const local = dump?.get(ref.fileId, ref.filename);
                   if (local) fromDump++;
                   let got1 = local;
+                  if (!got1 && ref.type === "sandbox") got1 = await downloadSandboxFile(ref, token, cid);
                   if (!got1) {
                     try { got1 = await downloadFile(ref.fileId, token, ref.filename); }
                     catch (e) {
