@@ -415,7 +415,7 @@ const jsonDirs = [];
 if (existsSync(join(root, "json"))) jsonDirs.includes(join(root, "json")) || jsonDirs.push(join(root, "json"));
 
 let rendered = 0, changed = 0, failed = 0;
-const groups = [], overview = [];
+const groups = [], overview = [], archived = [];
 for (const dir of jsonDirs.sort()) {
   const base = dirname(dir);
   const project = relative(root, base).split(sep)[0] === "projects" ? basename(base) : null;
@@ -429,7 +429,7 @@ for (const dir of jsonDirs.sort()) {
   const loaded = new Map(); // all titles first, for the chat list in every page
   for (const c of chats) {
     const convo = readJson(join(dir, c.fname + ".json"), null);
-    if (convo?.mapping) { c.title = convo.title || c.fname; loaded.set(c.fname, convo); }
+    if (convo?.mapping) { c.title = (convo.is_archived ? "🗄 " : "") + (convo.title || c.fname); c.archived = !!convo.is_archived; loaded.set(c.fname, convo); }
   }
   const sidebarAll = chats.filter((c) => c.title);
   for (const c of sidebarAll) {
@@ -460,6 +460,8 @@ for (const dir of jsonDirs.sort()) {
     loaded.delete(c.fname);
   }
   const items = sidebarAll.map((c) => ({ title: c.title, href: `html/${c.fname}.html` }));
+  const prefix = relative(root, base).split(sep).join("/");
+  for (const c of sidebarAll) if (c.archived) archived.push({ title: c.title, href: prefix ? `${prefix}/html/${c.fname}.html` : `html/${c.fname}.html` });
   if (only) continue; // index and project pages need every chat
   if (!project) { groups.push({ name: "Chats without a project", prefix: relative(root, base).split(sep).join("/"), items }); continue; }
   // GPTs this project uses: linked from the archive, or hard-linked into the project folder
@@ -480,6 +482,7 @@ for (const dir of jsonDirs.sort()) {
 if (!only) {
   const all = groups.sort((a, b) => (a.prefix === "") - (b.prefix === "") || a.name.localeCompare(b.name))
     .map((g) => ({ name: g.name, items: g.items.map((i) => ({ ...i, href: g.prefix ? `${g.prefix}/${i.href}` : i.href })) }));
+  if (archived.length) all.push({ name: "Archived chats", items: archived });
   if (gpts.size) all.push({ name: "Custom GPTs", items: [...gpts.values()].sort((a, b) => a.name.localeCompare(b.name)).map((g) => ({ title: g.name, href: `gpts/${g.base}.html` })) });
   const rootChats = groups.find((g) => g.prefix === "")?.items.length || 0;
   writeIfChanged(join(root, "overview.html"), mdPage("Overview", [`# ChatGPT Archive`, "",
