@@ -416,8 +416,33 @@ function localLibraryLinks(text, fileMap) {
   });
 }
 
+// Files ChatGPT read from Google Drive / Gmail through a connector: fileId → link to the original,
+// taken from the tool call just before the result (they stay where they are, no download)
+function connectorLinks(convo) {
+  const links = new Map(), mapping = convo.mapping || {};
+  for (const node of Object.values(mapping)) {
+    const atts = (node.message?.metadata?.attachments || []).filter((a) => a.source === "connector" && a.id);
+    if (!atts.length) continue;
+    let p = node.parent;
+    for (let step = 0; p && step < 6; step++, p = mapping[p]?.parent) {
+      const m = mapping[p]?.message, t = m?.content?.text;
+      if (m?.author?.role !== "assistant" || !t?.startsWith("{")) continue;
+      let call; try { call = JSON.parse(t); } catch { break; }
+      const a = call.args || {}, path = call.path || "";
+      const url = a.url || (/Google Drive/.test(path) && a.id ? `https://drive.google.com/open?id=${a.id}` : null)
+        || (/Gmail/.test(path) && a.message_id ? `https://mail.google.com/mail/u/0/#all/${a.message_id}` : null);
+      if (url) for (const att of atts) if (!links.has(att.id)) links.set(att.id, url);
+      break;
+    }
+  }
+  return links;
+}
+// Where an attachment link points: the original in Drive/Gmail, else the local copy
+const attachmentHref = (att, fileMap, links) => links.get(att.id) || fileMap[att.id];
+
 function extractFileReferences(convo) {
   const refs = [];
+  const links = connectorLinks(convo);
   const seen = new Set();
   const mapping = convo.mapping || {};
   for (const node of Object.values(mapping)) {
@@ -439,7 +464,7 @@ function extractFileReferences(convo) {
     }
     if (msg.metadata?.attachments) {
       for (const att of msg.metadata.attachments) {
-        if (att.id && !seen.has(att.id)) {
+        if (att.id && !seen.has(att.id) && !links.has(att.id)) {
           seen.add(att.id);
           refs.push({ fileId: att.id, filename: att.name || "attachment", type: "attachment" });
         }
@@ -639,6 +664,7 @@ function conversationToMarkdown(convo, fileMap = {}) {
     : "";
 
   const lines   = [`# ${title}`, ""];
+  const links   = connectorLinks(convo);
   if (dateStr) lines.push(`*${dateStr}*\n`);
 
   const mapping = convo.mapping || {};
@@ -658,8 +684,8 @@ function conversationToMarkdown(convo, fileMap = {}) {
           // Tool output is internal, except generated images (DALL·E / GPT-4o image gen)
           const imgs = toolImagePaths(msg, fileMap);
           if (imgs.length) lines.push(`## Assistant\n\n${imgs.map((p) => `![image](${mdUrl(p)})`).join("\n")}\n`);
-          const atts = (msg.metadata?.attachments || []).filter((a) => a.id && fileMap[a.id]);
-          if (atts.length) lines.push(`## Files used by a tool\n\n${atts.map((a) => `📎 [${a.name || "attachment"}](${mdUrl(fileMap[a.id])})`).join("\n")}\n`);
+          const atts = (msg.metadata?.attachments || []).filter((a) => a.id && attachmentHref(a, fileMap, links));
+          if (atts.length) lines.push(`## Files used by a tool\n\n${atts.map((a) => `📎 [${a.name || "attachment"}](${mdUrl(attachmentHref(a, fileMap, links))})`).join("\n")}\n`);
           queue.push(...(node.children || []));
           continue;
         }
@@ -678,8 +704,8 @@ function conversationToMarkdown(convo, fileMap = {}) {
         }
         if (msg.metadata?.attachments) {
           for (const att of msg.metadata.attachments) {
-            if (att.id && fileMap[att.id]) {
-              textParts.push(`\n📎 [${att.name || "attachment"}](${mdUrl(fileMap[att.id])})`);
+            if (att.id && attachmentHref(att, fileMap, links)) {
+              textParts.push(`\n📎 [${att.name || "attachment"}](${mdUrl(attachmentHref(att, fileMap, links))})`);
             }
           }
         }
@@ -703,6 +729,7 @@ function conversationToHtml(convo, fileMap = {}, allConversations = [], currentF
 
   const messages = [];
   const mapping  = convo.mapping || {};
+  const links    = connectorLinks(convo);
   const rootId   = Object.keys(mapping).find((k) => mapping[k].parent == null);
 
   if (rootId) {
@@ -733,8 +760,8 @@ function conversationToHtml(convo, fileMap = {}, allConversations = [], currentF
         const attachments = [];
         if (msg.metadata?.attachments) {
           for (const att of msg.metadata.attachments) {
-            if (att.id && fileMap[att.id]) {
-              attachments.push({ name: att.name || "attachment", path: fileMap[att.id] });
+            if (att.id && attachmentHref(att, fileMap, links)) {
+              attachments.push({ name: att.name || "attachment", path: attachmentHref(att, fileMap, links) });
             }
           }
         }
