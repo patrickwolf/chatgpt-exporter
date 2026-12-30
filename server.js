@@ -402,6 +402,20 @@ function deduplicateFilename(name, usedNames) {
 
 // ── File reference extraction ────────────────────────────────────────
 
+// Files ChatGPT saved to the user's Library are linked in answers as chatgpt.com/library?file_id=libfile_…;
+// the official export's library_files.json maps those ids to normal file ids (set by openDump)
+let libraryIndex = new Map(); // libfile id → { fileId, name, deleted }
+const LIBRARY_LINK = /https:\/\/chatgpt\.com\/library\?file_id=(libfile_[0-9a-f]+)/g;
+// Markdown link target; <…> keeps spaces and brackets in folder names working
+const mdUrl = (p) => /[\s()<>]/.test(p) ? `<${p}>` : p;
+// Library links that are saved locally point to the local copy
+function localLibraryLinks(text, fileMap) {
+  return text.replace(LIBRARY_LINK, (url, lib) => {
+    const p = fileMap[libraryIndex.get(lib)?.fileId];
+    return p ? mdUrl(p) : url;
+  });
+}
+
 function extractFileReferences(convo) {
   const refs = [];
   const seen = new Set();
@@ -428,6 +442,17 @@ function extractFileReferences(convo) {
         if (att.id && !seen.has(att.id)) {
           seen.add(att.id);
           refs.push({ fileId: att.id, filename: att.name || "attachment", type: "attachment" });
+        }
+      }
+    }
+    // Library files linked in the text (deleted ones and unknown ids can't be fetched: skipped)
+    for (const part of msg.content?.parts || []) {
+      if (typeof part !== "string") continue;
+      for (const [, lib] of part.matchAll(LIBRARY_LINK)) {
+        const f = libraryIndex.get(lib);
+        if (f && !f.deleted && !seen.has(f.fileId)) {
+          seen.add(f.fileId);
+          refs.push({ fileId: f.fileId, filename: f.name, type: "library" });
         }
       }
     }
@@ -545,6 +570,14 @@ function openDump(dumpDir) {
   let names = {};
   try { names = JSON.parse(readFileSync(join(dumpDir, "conversation_asset_file_names.json"), "utf8")); } catch {}
   const dats = new Set(readdirSync(dumpDir).filter((f) => f.endsWith(".dat")));
+  libraryIndex = new Map();
+  try {
+    for (const f of JSON.parse(readFileSync(join(dumpDir, "library_files.json"), "utf8"))) {
+      const lib = JSON.stringify(f.id ?? "").match(/libfile_[0-9a-f]+/)?.[0];
+      if (lib && f.file_id) libraryIndex.set(lib, { fileId: f.file_id, name: f.file_name || f.normalized_name || lib,
+        deleted: f.deleted_at != null && f.deleted_at !== "None" });
+    }
+  } catch { /* older exports have no library list */ }
   return {
     dir: dumpDir,
     fileCount: dats.size,
@@ -624,9 +657,9 @@ function conversationToMarkdown(convo, fileMap = {}) {
         if (role === "tool") {
           // Tool output is internal, except generated images (DALL·E / GPT-4o image gen)
           const imgs = toolImagePaths(msg, fileMap);
-          if (imgs.length) lines.push(`## Assistant\n\n${imgs.map((p) => `![image](${p})`).join("\n")}\n`);
+          if (imgs.length) lines.push(`## Assistant\n\n${imgs.map((p) => `![image](${mdUrl(p)})`).join("\n")}\n`);
           const atts = (msg.metadata?.attachments || []).filter((a) => a.id && fileMap[a.id]);
-          if (atts.length) lines.push(`## Files used by a tool\n\n${atts.map((a) => `📎 [${a.name || "attachment"}](${fileMap[a.id]})`).join("\n")}\n`);
+          if (atts.length) lines.push(`## Files used by a tool\n\n${atts.map((a) => `📎 [${a.name || "attachment"}](${mdUrl(fileMap[a.id])})`).join("\n")}\n`);
           queue.push(...(node.children || []));
           continue;
         }
@@ -638,7 +671,7 @@ function conversationToMarkdown(convo, fileMap = {}) {
             textParts.push(part);
           } else if (part?.content_type === "image_asset_pointer" && part.asset_pointer) {
             const match = part.asset_pointer.match(/^(?:file-service|sediment):\/\/(.+)$/);
-            textParts.push(match && fileMap[match[1]] ? `![image](${fileMap[match[1]]})` : "[image]");
+            textParts.push(match && fileMap[match[1]] ? `![image](${mdUrl(fileMap[match[1]])})` : "[image]");
           } else {
             textParts.push(JSON.stringify(part));
           }
@@ -646,11 +679,11 @@ function conversationToMarkdown(convo, fileMap = {}) {
         if (msg.metadata?.attachments) {
           for (const att of msg.metadata.attachments) {
             if (att.id && fileMap[att.id]) {
-              textParts.push(`\n📎 [${att.name || "attachment"}](${fileMap[att.id]})`);
+              textParts.push(`\n📎 [${att.name || "attachment"}](${mdUrl(fileMap[att.id])})`);
             }
           }
         }
-        const text = stripCitations(textParts.join("\n")).trim();
+        const text = localLibraryLinks(stripCitations(textParts.join("\n")), fileMap).trim();
         if (text) lines.push(`## ${role.charAt(0).toUpperCase() + role.slice(1)}\n\n${text}\n`);
       }
       queue.push(...(node.children || []));
@@ -705,7 +738,7 @@ function conversationToHtml(convo, fileMap = {}, allConversations = [], currentF
             }
           }
         }
-        const text = stripCitations(textParts.join("\n")).trim();
+        const text = localLibraryLinks(stripCitations(textParts.join("\n")), fileMap).trim();
         if (role === "tool" && imageParts.length) {
           // Generated images: show them as a visible assistant message, not hidden as tool output
           messages.push({ role: "assistant", text: "", images: imageParts, attachments: [], isInternal: false, contentType });
