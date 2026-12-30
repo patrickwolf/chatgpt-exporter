@@ -113,8 +113,11 @@ function messagesOf(convo, fileMap) {
     const m = part?.content_type === "image_asset_pointer" && part.asset_pointer?.match(/^(?:file-service|sediment):\/\/(.+)$/);
     return m && typeof fileMap[m[1]] === "string" ? fileMap[m[1]] : null;
   };
-  const fileOf = (att) => ({ name: att.name || "file", href: links.get(att.id) || (typeof fileMap[att.id] === "string" ? fileMap[att.id] : null),
-    where: links.has(att.id) ? (links.get(att.id).includes("mail.google") ? "Gmail" : "Google Drive") : null });
+  // local copy if saved, plus the original in Drive/Gmail when ChatGPT fetched it from there
+  const fileOf = (att) => {
+    const local = typeof fileMap[att.id] === "string" ? fileMap[att.id] : null, url = links.get(att.id) || null;
+    return { name: att.name || "file", href: local || url, url, where: url ? (url.includes("mail.google") ? "Gmail" : "Google Drive") : null };
+  };
   const out = [];
   let pending = { images: [], files: [] }; // made or used by internal steps, shown with the next answer
   const flushPending = () => {
@@ -154,7 +157,8 @@ function messagesOf(convo, fileMap) {
   return out;
 }
 
-const fileLine = (f) => f.href ? `📎 [${f.name}](${mdUrl(f.href)})${f.where ? ` *(${f.where})*` : ""}` : `📎 ${f.name} *(not saved)*`;
+const fileLine = (f) => !f.href ? `📎 ${f.name} *(not saved)*`
+  : `📎 [${f.name}](${mdUrl(f.href)})${f.url ? (f.href === f.url ? ` *(${f.where})*` : ` · [${f.where}](${mdUrl(f.url)})`) : ""}`;
 const iso = (t) => typeof t === "number" ? new Date(t * 1000).toISOString() : t || "";
 const yamlStr = (s) => JSON.stringify(String(s ?? ""));
 
@@ -222,7 +226,7 @@ function toHtml(convo, msgs, sidebar, assetsRel, homeLabel) {
   const title = convo.title || "Untitled";
   const date = convo.create_time ? iso(convo.create_time).replace("T", " ").slice(0, 16) + " UTC" : "";
   const filesHtml = (fs) => fs.length ? `<div class="files">${fs.map((f) => f.href
-    ? `<a class="file" href="${esc(f.href)}" target="_blank">📎 ${esc(f.name)}${f.where ? ` <span class="where">${f.where}</span>` : ""}</a>`
+    ? `<span class="file"><a href="${esc(f.href)}" target="_blank">📎 ${esc(f.name)}</a>${f.url ? (f.href === f.url ? ` <span class="where">${f.where}</span>` : ` <a class="where" href="${esc(f.url)}" target="_blank">${f.where} ↗</a>`) : ""}</span>`
     : `<span class="file missing">📎 ${esc(f.name)} <span class="where">not saved</span></span>`).join("")}</div>` : "";
   const imagesHtml = (ps) => ps.length ? `<div class="images">${ps.map((p) => `<a href="${esc(p)}" target="_blank"><img src="${esc(p)}" loading="lazy" alt=""></a>`).join("")}</div>` : "";
   const body = msgs.map((m) => {
@@ -253,7 +257,7 @@ header h1{font-size:22px;margin:0} header .date{color:#6b6b6b;font-size:13px;mar
 .md blockquote{border-left:3px solid #ddd;margin:8px 0;padding-left:12px;color:#555} .md hr{border:none;border-top:1px solid #eee;margin:20px 0}
 .images img{max-width:100%;max-height:520px;border-radius:10px;margin:6px 0;display:block} .bubble .images img{max-width:280px}
 .files{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px} .file{display:inline-flex;gap:6px;align-items:center;border:1px solid #e5e5e5;background:#fafafa;border-radius:8px;padding:5px 10px;font-size:13px;color:#0d0d0d;text-decoration:none;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.file.missing{color:#888} .where{color:#888;font-size:12px}
+.file a{color:inherit;text-decoration:none} .file a.where:hover{text-decoration:underline} .file.missing{color:#888} .where{color:#888;font-size:12px}
 .sources{margin-top:8px;font-size:13px} .sources summary{cursor:pointer;color:#6b6b6b} .sources ul{margin:6px 0;padding-left:20px}
 @media (max-width:800px){nav{display:none}} .framed nav{display:none}
 ${GENUI_CSS}
@@ -445,7 +449,7 @@ for (const dir of jsonDirs.sort()) {
       for (const m of msgs) for (const [, label, url] of m.text.matchAll(/\[([^\]]*)\]\((https:\/\/chatgpt\.com\/library\?[^)\s]*)\)/g))
         stats.library.set(url, { name: label || "Library file", title: c.title, fname: c.fname });
       for (const m of msgs) for (const f of m.files) {
-        if (f.where) stats.links.set(f.href, { name: f.name, where: f.where, title: c.title, fname: c.fname });
+        if (f.url && f.href === f.url) stats.links.set(f.url, { name: f.name, where: f.where, title: c.title, fname: c.fname });
         else if (!f.href) stats.missing.push({ name: f.name, title: c.title, fname: c.fname });
       }
       const md = toMarkdown(convo, msgs, project);
