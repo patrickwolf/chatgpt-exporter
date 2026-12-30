@@ -405,7 +405,7 @@ function deduplicateFilename(name, usedNames) {
 // Files ChatGPT saved to the user's Library are linked in answers as chatgpt.com/library?file_id=libfile_…;
 // the official export's library_files.json maps those ids to normal file ids (set by openDump)
 let libraryIndex = new Map(); // libfile id → { fileId, name, deleted }
-const LIBRARY_LINK = /https:\/\/chatgpt\.com\/library\?file_id=(libfile_[0-9a-f]+)/g;
+const LIBRARY_LINK = /https:\/\/chatgpt\.com\/library\?file_id=(libfile_[0-9a-f]+)(?:&[^)\s]*)?/g;
 // Markdown link target; <…> keeps spaces and brackets in folder names working
 const mdUrl = (p) => /[\s()<>]/.test(p) ? `<${p}>` : p;
 // Library links that are saved locally point to the local copy
@@ -1804,16 +1804,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
             if (existsSync(jsonPath) && !needsFiles && !changed) {
               if (cid in pending) { delete pending[cid]; savePending(); }
               log(`SKIP     "${title}" — already complete`);
-              try {
-                const convo = JSON.parse(readFileSync(jsonPath, "utf8"));
-                const fileMap = readFileMap(join(convFilesDir, fname));
-                if (fmts.markdown) { mkdirSync(convMdDir, { recursive: true }); writeFileSync(join(convMdDir, `${fname}.md`), conversationToMarkdown(convo, fileMap), "utf8"); }
-                if (fmts.html) {
-                  const groupKey = baseDirParts.length ? baseDirParts.join("/") : "__root__";
-                  mkdirSync(convHtmlDir, { recursive: true });
-                  writeFileSync(join(convHtmlDir, `${fname}.html`), conversationToHtml(convo, fileMap, convosByGroup[groupKey] || [], fname), "utf8");
-                }
-              } catch (e) { log(`RENDER   "${title}" — could not render again: ${e.message}`); }
+              ensureHtml(JSON.parse(readFileSync(jsonPath, "utf8")), fname);
               skipped++;
               const done = newCount + skipped + failed.length;
               if (skipped % 25 === 0 || done === total) {
