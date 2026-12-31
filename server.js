@@ -1442,8 +1442,9 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
           continue;
         }
         sendEvent("status", status(fi + 1, files.length, fileName));
+        let local = null;
         try {
-          const local = dump?.get(fileId, fileName);
+          local = dump?.get(fileId, fileName);
           if (local) fromDump++;
           const { buffer, filename: dlName } = local || await downloadFile(fileId, token, fileName, null, gizmoId);
           const safe = safeFileName(dlName || fileName);
@@ -1456,6 +1457,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
           if (!local) await sleep(delayMs("file"));
         } catch (e) {
           if (abortReason) throw e;
+          if (!local) await sleep(delayMs("file")); // a failed request counts against the limit too
           log(`FILEFAIL ${kind.toLowerCase()} "${name}" ${fileName} (${fileId}): ${e.message}`);
           const runs = isPermanentFileError(e.message) ? cfg().giveUpFileAfterRuns : (pending[pKey]?.runs || 0) + 1;
           if (runs >= cfg().giveUpFileAfterRuns) {
@@ -1951,8 +1953,9 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
               for (const ref of fileRefs) {
                 if (ref.fileId in fileMap) continue;
                 if (!isRetry) totalFiles++;
+                let local = null;
                 try {
-                  const local = dump?.get(ref.fileId, ref.filename);
+                  local = dump?.get(ref.fileId, ref.filename);
                   if (local) fromDump++;
                   let got1 = local;
                   if (!got1 && ref.type === "sandbox") got1 = await downloadSandboxFile(ref, token, cid);
@@ -1979,6 +1982,7 @@ async function runExport(token, outputDir, concurrency, createZip, keepAwake, ex
                   if (!local) await sleep(delayMs("file")); // only pause after real API calls
                 } catch (e) {
                   if (abortReason) throw e;
+                  if (!local) await sleep(delayMs("file")); // a failed request counts against the limit too
                   lastError[ref.fileId] = e.message;
                   if (isPermanentFileError(e.message)) {
                     // Gone on ChatGPT (e.g. expired code-interpreter output): record once, never retry
